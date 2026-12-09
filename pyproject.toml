@@ -1,0 +1,50 @@
+[project]
+name = "tapo-smart-home"
+version = "2.0.0"
+description = "Self-hosted web dashboard and automation for TP-Link Tapo / Kasa smart-home devices"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi==0.166.0",
+  "starlette==1.10.0",
+  "uvicorn==0.56.0",
+  "Jinja2==3.1.6",
+  "MarkupSafe==3.0.4",
+  "aiomysql==0.3.2",
+  "PyMySQL==1.2.4",
+  "aiohttp==3.14.5",
+  "anyio==4.16.0",
+  "python-dotenv==1.2.4",
+  "python-kasa==0.13.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0", "ruff==0.17.6", "httpx==0.29.0"]
+
+[project.scripts]
+tapo = "tapo.__main__:main"
+
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["tapo*"]
+
+[tool.setuptools.package-data]
+tapo = ["templates/**/*.html", "static/**/*", "i18n/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["python-libs", "frontend", "node_modules"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "I"]
+ignore = ["E501", "UP007", "UP045", "B008"]

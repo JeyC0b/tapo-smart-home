@@ -1,0 +1,119 @@
+{#
+  Widget tile body (no chrome, no drag & drop) — the Alpine port of the old WidgetTile.svelte.
+  Rendered inside a card on /widgets (list + editor preview) and on the home grid.
+
+  Usage, anywhere inside an Alpine component:
+    {% from "partials/widget_tile.html" import widget_tile %}
+    {{ widget_tile('tile.widget', 'data.devices', 'httpData[tile.widget.id]') }}
+
+  Every argument is a JavaScript EXPRESSION, evaluated in the caller's Alpine scope:
+    w             the widget {id, kind, title, config}
+    devices       device rows (for device / sensor widgets)
+    http          {value, cached_at, error} from /api/widgets/{id}/value (http widgets)
+    group_state   {on, total, any_on, all_on}; missing → "— Group —" placeholder (group widgets)
+    group_config  app_device_groups.config ({render_as, overlay_icon}) or null (group widgets)
+    chart_preview 'true' in the widget editor: a chart draws its unsaved config (partials/chart.html)
+
+  The tile is pure presentation: it adds one nested Alpine scope with a single reactive getter,
+  `wv` (WidgetTile.view(...) from js/widget-tile.js, which the page must load), so it follows
+  every change of its inputs. It fills its parent: give the parent a height.
+#}
+{% from "partials/chart.html" import chart_body %}
+{% macro widget_tile(w, devices, http='null', group_state='null', group_config='null', chart_preview='false') %}
+<div x-data="{ get wv() { return WidgetTile.view({{ w }}, {{ devices }}, {{ http }}, {{ group_state }}, {{ group_config }}) } }"
+     class="flex h-full w-full flex-col gap-1 overflow-hidden p-2 text-slate-900 dark:text-slate-100"
+     :class="wv.hItems">
+  <div x-show="wv.showTitle" class="w-full truncate" :class="wv.titleCls" x-text="wv.title"></div>
+
+  {# device / sensor whose device is gone #}
+  <template x-if="(wv.kind === 'device' || wv.kind === 'sensor') && !wv.dev">
+    <div class="text-slate-400" x-text="t('widget_tile.device_disconnected')"></div>
+  </template>
+
+  {# device: on/off state #}
+  <template x-if="wv.kind === 'device' && wv.dev">
+    <div class="flex w-full flex-1 flex-col" :class="wv.vAlign + ' ' + wv.hItems">
+      <div class="flex items-center gap-2 tabular-nums" :class="wv.mainCls">
+        <span x-show="wv.stateDisplay !== 'text'" class="flex shrink-0"
+              x-html="iconSvg(wv.dev?.on ? 'bolt' : 'power', wv.iconPx, wv.dev?.on ? 'text-emerald-500' : 'text-slate-400')"></span>
+        <span x-show="wv.stateDisplay !== 'icon'"
+              :class="wv.dev?.on ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'"
+              x-text="wv.dev?.on ? t('widget_tile.on') : t('widget_tile.off')"></span>
+      </div>
+      <div class="mt-1 w-full truncate text-sm text-slate-700 dark:text-slate-200" :class="wv.hTxt" x-text="wv.dev?.name"></div>
+      <div x-show="wv.showMeta && wv.dev?.meta" class="w-full truncate text-xs text-slate-500" :class="wv.hTxt" x-text="wv.dev?.meta"></div>
+    </div>
+  </template>
+
+  {# group #}
+  <template x-if="wv.kind === 'group' && !wv.grp">
+    <div class="text-slate-400" x-text="'— ' + t('widget_tile.group_label') + ' —'"></div>
+  </template>
+  <template x-if="wv.kind === 'group' && wv.grp">
+    <div class="flex w-full flex-1 flex-col" :class="(wv.grp?.deviceLike ? 'relative ' : '') + wv.vAlign + ' ' + wv.hItems">
+      <div class="flex items-center gap-2 tabular-nums" :class="wv.mainCls">
+        <span x-show="wv.stateDisplay !== 'text'" class="flex shrink-0"
+              x-html="iconSvg(wv.grp?.icon, wv.iconPx, wv.grp?.iconCls)"></span>
+        <span x-show="!wv.grp?.deviceLike" class="flex shrink-0">{{ icon('layers', 14, 'text-slate-400') }}</span>
+        <span x-show="wv.stateDisplay !== 'icon'"
+              :class="wv.grp?.on ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'"
+              x-text="wv.grp?.on ? t('widget_tile.on') : t('widget_tile.off')"></span>
+      </div>
+      <div class="mt-1 w-full truncate text-sm text-slate-700 dark:text-slate-200" :class="wv.hTxt" x-text="wv.grp?.label"></div>
+      <div x-show="wv.showMeta" class="w-full truncate text-xs text-slate-500" :class="wv.hTxt" x-text="wv.grp?.count"></div>
+      {# "looks like a device" rendering: discreet corner icon hinting that this is a group #}
+      <span x-show="wv.grp?.deviceLike" class="absolute top-1 left-1 flex text-slate-400/80 dark:text-slate-500/80"
+            x-html="iconSvg(wv.grp?.overlay, 12)"></span>
+    </div>
+  </template>
+
+  {# sensor: one big value + the rest as meta #}
+  <template x-if="wv.kind === 'sensor' && wv.dev">
+    <div class="flex w-full min-w-0 flex-1 flex-col" :class="wv.vAlign + ' ' + wv.hItems">
+      <div class="w-full truncate text-base font-semibold text-slate-800 dark:text-slate-100" :class="wv.hTxt" x-text="wv.dev?.name"></div>
+      <div x-show="wv.sensor?.value != null" class="leading-tight tabular-nums" :class="wv.mainCls"><span x-text="wv.sensor?.value"></span><span class="ml-0.5 text-base font-normal text-slate-500" x-text="wv.sensor?.unit"></span></div>
+      <div x-show="wv.sensor?.value == null" class="text-slate-400" :class="wv.mainSize">—</div>
+      <div x-show="wv.showMeta" class="w-full truncate text-xs text-slate-500" :class="wv.hTxt" x-text="wv.sensor?.meta"></div>
+    </div>
+  </template>
+
+  {# http: cached API value #}
+  <template x-if="wv.kind === 'http'">
+    <div class="flex w-full flex-1 flex-col" :class="wv.vAlign + ' ' + wv.hItems">
+      <div x-show="wv.http?.nameShown" class="w-full truncate text-base font-semibold text-slate-800 dark:text-slate-100" :class="wv.hTxt" x-text="wv.title"></div>
+      <div class="w-full truncate leading-tight tabular-nums" :class="wv.mainCls + ' ' + wv.hTxt"><span x-show="wv.http?.prefix" :class="wv.http?.preCls" x-text="wv.http?.prefix"></span> <span x-text="wv.http?.main"></span> <span x-show="wv.http?.suffix" class="ml-0.5" :class="wv.http?.sufCls" x-text="wv.http?.suffix"></span></div>
+      <div x-show="wv.http?.error" class="w-full truncate text-[11px] text-rose-500" :class="wv.hTxt" :title="wv.http?.error || null" x-text="wv.http?.errorText"></div>
+      <div x-show="wv.http?.refreshed" class="w-full truncate text-[11px] text-slate-500" :class="wv.hTxt" x-text="wv.http?.refreshed"></div>
+    </div>
+  </template>
+
+  {# label: rich items or a single text #}
+  <template x-if="wv.kind === 'label' && wv.items">
+    <div class="flex w-full flex-1 flex-col gap-1" :class="wv.vAlign">
+      <template x-for="(it, i) in wv.items" :key="i">
+        <div :class="it.cls" :role="it.type === 'divider' ? 'separator' : null" x-text="it.text"></div>
+      </template>
+    </div>
+  </template>
+  <template x-if="wv.kind === 'label' && !wv.items">
+    <div class="flex w-full flex-1" :class="wv.vAlign + ' ' + wv.hItems">
+      <div class="truncate" :class="wv.mainSize + ' ' + wv.mainWeight + ' ' + wv.hTxt" :style="wv.labelStyle" x-text="wv.labelText"></div>
+    </div>
+  </template>
+
+  <template x-if="wv.kind === 'spacer'">
+    <div class="h-full w-full"></div>
+  </template>
+
+  {# chart: history of HTTP widgets / device metrics (js/chart.js) #}
+  <template x-if="wv.kind === 'chart'">
+    {{ chart_body(w, chart_preview) }}
+  </template>
+
+  <template x-if="wv.kind === 'line'">
+    <div class="flex h-full w-full items-center px-1">
+      <hr class="w-full" :class="wv.lineCls">
+    </div>
+  </template>
+</div>
+{% endmacro %}

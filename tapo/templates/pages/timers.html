@@ -1,0 +1,316 @@
+{% extends "base.html" %}
+{% block title %}{{ t('timers.title') }} · Tapo Smart Home{% endblock %}
+{% block scripts %}<script src="{{ static_url('js/pages/timers.js') }}"></script>{% endblock %}
+{% block content %}
+<div x-data="timersPage" x-cloak>
+  <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+    <h1 class="text-2xl font-bold">{{ t('timers.title') }}</h1>
+    <div class="flex flex-wrap gap-1">
+      <button class="btn-ghost text-xs" :class="data.view === 'pending' ? 'bg-brand-600! text-white!' : ''" @click="changeView('pending')">{{ t('timers.view_pending') }}</button>
+      <button class="btn-ghost text-xs" :class="data.view === 'history' ? 'bg-brand-600! text-white!' : ''" @click="changeView('history')">{{ t('timers.view_history') }}</button>
+      <button class="btn-ghost text-xs" :class="data.view === 'all' ? 'bg-brand-600! text-white!' : ''" @click="changeView('all')">{{ t('timers.view_all') }}</button>
+      <button class="btn-primary inline-flex items-center gap-1 text-sm" @click="openCreate()">
+        {{ icon('plus', 14) }}{{ t('timers.new_timer') }}
+      </button>
+    </div>
+  </div>
+
+  <div class="card overflow-x-auto">
+    <div x-show="data.timers.length === 0" class="py-6 text-center text-slate-500">{{ t('timers.empty') }}</div>
+    <table x-show="data.timers.length > 0" class="w-full text-sm">
+      <thead class="text-left text-xs uppercase text-slate-500">
+        <tr>
+          <th class="py-1 pr-2">{{ t('timers.col_status') }}</th>
+          <th class="pr-2">{{ t('timers.col_time') }}</th>
+          <th class="pr-2">{{ t('timers.col_action') }}</th>
+          <th class="pr-2">{{ t('timers.col_device') }}</th>
+          <th class="pr-2">{{ t('timers.col_repeat') }}</th>
+          <th class="pr-2">{{ t('timers.col_note') }}</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        <template x-for="timer in data.timers" :key="timer.id">
+          <tr class="border-t border-slate-100 transition-colors hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/40">
+            <td class="py-1 pr-2">
+              <span :class="statusBadge(timer.status, !!timer.retry_at)" x-text="statusLabel(timer.status)"></span>
+            </td>
+            <td class="whitespace-nowrap pr-2">
+              <div class="font-mono text-xs" x-text="stamp(timer.run_at)"></div>
+              <div x-show="timer.executed_at" class="text-[10px] text-slate-500"
+                   x-text="t('timers.executed_short') + ' ' + stamp(timer.executed_at)"></div>
+              <!-- A pending timer whose device did not answer keeps retrying;
+                   show when the next attempt is due so the state is not a mystery. -->
+              <div x-show="timer.status === 'pending' && timer.retry_at" class="text-[10px] text-amber-600 dark:text-amber-400"
+                   x-text="t('timers.retry_at', { ts: stamp(timer.retry_at) }) + ' · ' + t('timers.attempt_badge', { n: timer.attempt_count })"></div>
+              <div x-show="timer.error_message" class="text-[10px] text-rose-500" :title="timer.error_message || ''"
+                   x-text="t('timers.error_prefix') + ' ' + (timer.error_message || '').slice(0, 60)"></div>
+            </td>
+            <td class="pr-2">
+              <span class="font-medium" x-text="actionLabel(timer.action)"></span>
+              <span x-show="timer.duration_minutes && (timer.action === 'on_for' || timer.action === 'off_for')"
+                    class="text-xs text-slate-500" x-text="' ' + timer.duration_minutes + 'm'"></span>
+            </td>
+            <td class="pr-2">
+              <div class="font-medium" x-text="dname(timer)"></div>
+              <div x-show="timer.title" class="text-[10px] text-slate-500" x-text="timer.title"></div>
+            </td>
+            <td class="pr-2 text-xs">
+              <span x-text="repeatText(timer)"></span>
+              <span x-show="timer.is_random" class="badge-warn ml-1">{{ t('timers.vacation_badge') }}</span>
+              <span x-show="timer.is_revert" class="badge-off ml-1">{{ t('timers.revert_badge') }}</span>
+            </td>
+            <td class="pr-2 text-xs text-slate-500" x-text="timer.note || ''"></td>
+            <td class="text-right">
+              <div class="flex justify-end gap-1">
+                <button class="btn-ghost text-xs" @click="showRuns(timer)"
+                        title="{{ t('timers.show_runs') }}" aria-label="{{ t('timers.show_runs') }}">{{ icon('logs', 12) }}</button>
+                <button x-show="timer.status === 'pending'" class="btn-ghost text-xs" @click="openEdit(timer)"
+                        title="{{ t('timers.edit') }}" aria-label="{{ t('timers.edit') }}">{{ icon('edit', 12) }}</button>
+                <button x-show="timer.status === 'pending'" class="btn-ghost text-xs" @click="cancelTimer(timer)"
+                        title="{{ t('timers.cancel_pending') }}" aria-label="{{ t('timers.cancel_pending') }}">{{ icon('pause', 12) }}</button>
+                <button x-show="timer.status !== 'pending'" class="btn-ghost text-xs" @click="openDuplicate(timer)"
+                        title="{{ t('timers.duplicate') }}" aria-label="{{ t('timers.duplicate') }}">{{ icon('copy', 12) }}</button>
+                <button class="btn-danger text-xs" @click="delTimer(timer)"
+                        title="{{ t('timers.delete') }}" aria-label="{{ t('timers.delete') }}">{{ icon('trash', 12) }}</button>
+              </div>
+            </td>
+          </tr>
+        </template>
+      </tbody>
+    </table>
+  </div>
+
+  <div x-show="data.totalPages > 1" class="mt-3 flex flex-wrap items-center justify-center gap-1">
+    <button class="btn-ghost text-xs" :disabled="data.page <= 1" @click="gotoPage(data.page - 1)">‹</button>
+    <template x-for="it in pageItems" :key="it.p">
+      <span class="contents">
+        <span x-show="it.gap" class="px-1 text-slate-400">…</span>
+        <button class="btn-ghost text-xs" :class="it.p === data.page ? 'bg-brand-600! text-white!' : ''"
+                @click="gotoPage(it.p)" x-text="it.p"></button>
+      </span>
+    </template>
+    <button class="btn-ghost text-xs" :disabled="data.page >= data.totalPages" @click="gotoPage(data.page + 1)">›</button>
+  </div>
+
+  <!-- Form modal: create / edit / duplicate -->
+  <template x-if="formOpen">
+    <div class="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/50 p-4"
+         role="dialog" aria-modal="true" tabindex="-1"
+         @click.self="formOpen = false" @keydown.escape.window="formOpen = false">
+      <form class="my-8 w-full max-w-2xl space-y-4 rounded-2xl bg-white p-5 shadow-xl dark:bg-slate-900"
+            @submit.prevent="submit()">
+        <h2 class="text-lg font-bold" x-text="formTitle"></h2>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <div class="label">{{ t('timers.name_optional') }}</div>
+            <input class="input" x-model="f.title" placeholder="{{ t('timers.name_placeholder') }}">
+          </div>
+          <div>
+            <div class="label">{{ t('timers.action') }}</div>
+            <select class="input" x-model="f.action">
+              <option value="on">{{ t('timers.act_on') }}</option>
+              <option value="off">{{ t('timers.act_off') }}</option>
+              <option value="toggle">{{ t('timers.act_toggle') }}</option>
+              <option value="on_for">{{ t('timers.act_on_for') }}</option>
+              <option value="off_for">{{ t('timers.act_off_for') }}</option>
+            </select>
+          </div>
+        </div>
+
+        <template x-if="isTimed">
+          <div>
+            <div class="label">{{ t('timers.duration_minutes') }}</div>
+            <input class="input" type="number" min="1" x-model.number="f.duration_minutes">
+          </div>
+        </template>
+
+        <div>
+          <div class="label">{{ t('timers.devices_multi') }}</div>
+          <div class="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <template x-for="grp in groupedDevices" :key="grp[0]">
+              <div>
+                <div class="mb-1 text-xs font-semibold uppercase text-slate-500" x-text="grp[0]"></div>
+                <div class="flex flex-wrap gap-1">
+                  <template x-for="d in grp[1]" :key="d.id">
+                    <button type="button" class="rounded-lg border px-2 py-1 text-xs transition"
+                            :class="f.device_ids.includes(d.id) ? chipOn : chipOff"
+                            @click="toggleDevice(d.id)" x-text="nameOf(d)"></button>
+                  </template>
+                </div>
+              </div>
+            </template>
+          </div>
+          <div class="mt-1 text-xs text-slate-500" x-text="t('timers.devices_selected', { n: f.device_ids.length })"></div>
+        </div>
+
+        <label class="flex items-center gap-2 text-sm">
+          <input type="checkbox" class="rounded-sm" x-model="f.is_random">
+          <span>{{ t('timers.vacation_mode') }}</span>
+        </label>
+
+        <template x-if="!f.is_random">
+          <div>
+            <div class="label">{{ t('timers.run_at') }}</div>
+            <input class="input" type="datetime-local" x-model="f.run_at">
+          </div>
+        </template>
+        <template x-if="f.is_random">
+          <div class="space-y-4">
+            <div class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-700/40 dark:bg-amber-900/20 dark:text-amber-200">
+              {{ t('timers.vacation_hint') }}
+            </div>
+            <div class="grid gap-3 sm:grid-cols-2">
+              <div>
+                <div class="label">{{ t('timers.window_from') }}</div>
+                <input class="input" type="time" x-model="f.random_window_start">
+              </div>
+              <div>
+                <div class="label">{{ t('timers.window_to') }}</div>
+                <input class="input" type="time" x-model="f.random_window_end">
+              </div>
+            </div>
+            <div class="grid gap-3 sm:grid-cols-2">
+              <div>
+                <div class="label">{{ t('timers.per_day_min') }}</div>
+                <input class="input" type="number" min="1" max="50" x-model.number="f.vacation_min_per_day">
+              </div>
+              <div>
+                <div class="label">{{ t('timers.per_day_max') }}</div>
+                <input class="input" type="number" min="1" max="50" x-model.number="f.vacation_max_per_day">
+              </div>
+              <div>
+                <div class="label">{{ t('timers.duration_min_from') }}</div>
+                <input class="input" type="number" min="1" x-model.number="f.vacation_min_duration_min">
+              </div>
+              <div>
+                <div class="label">{{ t('timers.duration_min_to') }}</div>
+                <input class="input" type="number" min="1" x-model.number="f.vacation_max_duration_min">
+              </div>
+            </div>
+            <div class="grid gap-3 sm:grid-cols-2">
+              <label class="flex items-center gap-2 text-sm">
+                <input type="checkbox" class="rounded-sm" x-model="f.vacation_pick_one">
+                <span>{{ t('timers.pick_one_each') }}</span>
+              </label>
+              <div>
+                <div class="label">{{ t('timers.dim_chance') }}</div>
+                <input class="input" type="number" min="0" max="100" x-model.number="f.vacation_dim_chance">
+              </div>
+            </div>
+            <details class="text-xs text-slate-500">
+              <summary class="cursor-pointer">{{ t('timers.advanced') }}</summary>
+              <div class="mt-2 text-[11px] text-slate-400">{{ t('timers.gap_hint') }}</div>
+              <div class="mt-2 grid gap-3 sm:grid-cols-2">
+                <div>
+                  <div class="label">{{ t('timers.gap_min') }}</div>
+                  <input class="input" type="number" min="1" x-model.number="f.random_min_minutes">
+                </div>
+                <div>
+                  <div class="label">{{ t('timers.gap_max') }}</div>
+                  <input class="input" type="number" min="1" x-model.number="f.random_max_minutes">
+                </div>
+              </div>
+            </details>
+          </div>
+        </template>
+
+        <div class="grid gap-3 sm:grid-cols-3">
+          <div>
+            <div class="label">{{ t('timers.repeat') }}</div>
+            <select class="input" x-model="f.repeat_kind">
+              <option value="once">{{ t('timers.repeat_once') }}</option>
+              <option value="minutely">{{ t('timers.repeat_minutely') }}</option>
+              <option value="hourly">{{ t('timers.repeat_hourly') }}</option>
+              <option value="daily">{{ t('timers.repeat_daily') }}</option>
+              <option value="weekly">{{ t('timers.repeat_weekly') }}</option>
+              <option value="monthly">{{ t('timers.repeat_monthly') }}</option>
+            </select>
+          </div>
+          <template x-if="f.repeat_kind !== 'once'">
+            <div>
+              <div class="label">{{ t('timers.every_n') }}</div>
+              <input class="input" type="number" min="1" x-model.number="f.repeat_interval">
+            </div>
+          </template>
+          <template x-if="f.repeat_kind !== 'once'">
+            <div>
+              <div class="label">{{ t('timers.repeat_until') }}</div>
+              <input class="input" type="datetime-local" x-model="f.repeat_until">
+            </div>
+          </template>
+        </div>
+
+        <div x-show="f.repeat_kind === 'daily' || f.repeat_kind === 'weekly'">
+          <div class="label">{{ t('timers.days_of_week') }}</div>
+          <div class="flex flex-wrap gap-1">
+            <template x-for="(label, i) in dayLabels" :key="i">
+              <button type="button" class="rounded-lg border px-2 py-1 text-xs transition"
+                      :class="f.days[i] ? chipOn : chipOff" @click="toggleDay(i)" x-text="label"></button>
+            </template>
+          </div>
+        </div>
+
+        <div>
+          <div class="label">{{ t('timers.note') }}</div>
+          <input class="input" x-model="f.note">
+        </div>
+
+        <div class="flex justify-end gap-2">
+          <button type="button" class="btn-ghost" @click="formOpen = false">{{ t('timers.cancel') }}</button>
+          <button type="submit" class="btn-primary inline-flex items-center gap-1" :disabled="busy">
+            <span class="inline-flex" x-html="busy ? spinnerSvg(14) : iconSvg('check', 14)"></span>
+            <span x-text="submitLabel"></span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </template>
+
+  <!-- Run log -->
+  <template x-if="runsTimer">
+    <div class="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/50 p-4"
+         role="dialog" aria-modal="true" tabindex="-1"
+         @click.self="closeRuns()" @keydown.escape.window="closeRuns()">
+      <div class="my-8 w-full max-w-2xl space-y-3 rounded-2xl bg-white p-5 shadow-xl dark:bg-slate-900">
+        <h2 class="flex items-center gap-2 text-lg font-bold">
+          {{ icon('logs', 16) }}<span x-text="t('timers.runs_title', { name: runsTimer.title || dname(runsTimer) })"></span>
+        </h2>
+        <div x-show="runsLoading" class="py-4 text-center text-slate-500">{{ t('timers.loading') }}</div>
+        <div x-show="!runsLoading && runs.length === 0" class="py-4 text-center text-slate-500">{{ t('timers.no_runs') }}</div>
+        <div x-show="!runsLoading && runs.length > 0" class="overflow-x-auto">
+          <table class="w-full text-sm">
+            <thead class="text-left text-xs uppercase text-slate-500">
+              <tr>
+                <th class="py-1 pr-2">{{ t('timers.col_time') }}</th>
+                <th class="pr-2">{{ t('timers.col_device') }}</th>
+                <th class="pr-2">{{ t('timers.col_action') }}</th>
+                <th class="pr-2">{{ t('timers.col_result') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template x-for="r in runs" :key="r.id">
+                <tr class="border-t border-slate-100 dark:border-slate-800">
+                  <td class="whitespace-nowrap py-1 pr-2 font-mono text-xs" x-text="stamp(r.ran_at)"></td>
+                  <td class="pr-2" x-text="runDevice(r)"></td>
+                  <td class="pr-2" x-text="actionLabel(r.action)"></td>
+                  <td class="pr-2">
+                    <span x-show="r.result === 'ok'" class="badge-on">{{ t('timers.run_ok') }}</span>
+                    <span x-show="r.result !== 'ok'" class="badge-err" :title="r.error_message || ''">{{ t('timers.run_error') }}</span>
+                    <div x-show="r.result !== 'ok' && r.error_message" class="text-[10px] text-rose-500"
+                         x-text="(r.error_message || '').slice(0, 80)"></div>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+        <div class="flex justify-end pt-2">
+          <button class="btn-ghost" @click="closeRuns()">{{ t('timers.close') }}</button>
+        </div>
+      </div>
+    </div>
+  </template>
+</div>
+{% endblock %}

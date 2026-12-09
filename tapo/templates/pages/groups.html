@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+{% block title %}{{ t('groups.title') }} · Tapo Smart Home{% endblock %}
+{% block scripts %}<script src="{{ static_url('js/pages/groups.js') }}"></script>{% endblock %}
+{% block content %}
+<div x-data="groupsPage" x-cloak class="space-y-4" @keydown.escape.window="editing = null">
+  <div class="flex items-center justify-between">
+    <h1 class="text-2xl font-bold">{{ t('groups.title') }}</h1>
+    <button type="button" class="btn-primary" @click="newGroup()">{{ icon('plus', 16) }} {{ t('groups.new_group') }}</button>
+  </div>
+
+  <p class="text-sm text-slate-500">{{ t('groups.intro') }}</p>
+
+  <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+    <template x-for="g in data.groups" :key="g.id">
+      <div class="card card-hover">
+        <div class="mb-2 flex items-center justify-between">
+          <div class="flex min-w-0 items-center gap-2">
+            <span class="inline-flex" :class="anyOn(g) ? 'text-emerald-500' : 'text-slate-400'" x-html="iconSvg(g.icon || 'bulb', 18)"></span>
+            <span class="truncate font-semibold" x-text="g.name"></span>
+            <span class="inline-flex text-slate-400">{{ icon('layers', 12) }}</span>
+          </div>
+          <div class="flex items-center gap-1">
+            <button type="button" class="btn-ghost p-1!" @click="edit(g)" title="{{ t('common.edit') }}" aria-label="{{ t('common.edit') }}">{{ icon('edit', 14) }}</button>
+            <button type="button" class="btn-danger p-1!" @click="del(g)" title="{{ t('common.delete') }}" aria-label="{{ t('common.delete') }}">{{ icon('trash', 14) }}</button>
+          </div>
+        </div>
+        <button type="button" class="relative w-full rounded-xl border-2 p-3 text-lg font-bold transition disabled:opacity-60"
+                :class="anyOn(g) ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300' : 'border-slate-300 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'"
+                :disabled="toggling[g.id]" @click="toggle(g)">
+          <span x-text="anyOn(g) ? t('groups.on') : t('groups.off')"></span>
+          <span class="block text-xs font-normal" x-text="t('groups.on_count', { on: onCount(g), total: g.members.length })"></span>
+          <span x-show="toggling[g.id]" class="absolute top-2 right-2 inline-flex" x-html="spinnerSvg(16)"></span>
+        </button>
+        <div x-show="g.room" class="mt-1 text-xs text-slate-500" x-text="g.room"></div>
+        <ul x-show="g.members.length" class="mt-2 space-y-0.5 text-xs text-slate-600 dark:text-slate-300">
+          <template x-for="m in g.members" :key="m.device_id">
+            <li class="flex items-center gap-1 truncate">
+              <span :class="m.state === 1 ? 'text-emerald-500' : 'text-slate-400'">●</span>
+              <span x-text="memberLabel(m)"></span>
+            </li>
+          </template>
+        </ul>
+        <div x-show="!g.members.length" class="mt-2 text-xs text-rose-500">{{ t('groups.empty_members') }}</div>
+      </div>
+    </template>
+    <div x-show="data.groups.length === 0" class="card text-sm text-slate-500">{{ t('groups.empty_list') }}</div>
+  </div>
+
+  <template x-if="editing">
+    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true"
+         @click.self="editing = null">
+      <form class="max-h-[90vh] w-full max-w-2xl space-y-3 overflow-y-auto rounded-2xl bg-white p-5 shadow-xl dark:bg-slate-900"
+            @submit.prevent="save()">
+        <h2 class="text-lg font-bold" x-text="editing.id ? t('groups.edit_group') : t('groups.new_group')"></h2>
+        <div x-show="err" class="rounded-sm bg-rose-50 p-2 text-sm text-rose-700 dark:bg-rose-950 dark:text-rose-200" x-text="err"></div>
+
+        <div class="grid gap-2 sm:grid-cols-3">
+          <div class="sm:col-span-2">
+            <div class="label">{{ t('groups.name') }}</div>
+            <input class="input" x-model="editing.name" placeholder="{{ t('groups.name_placeholder') }}">
+          </div>
+          <div>
+            <div class="label">{{ t('groups.icon') }}</div>
+            <select class="input" x-model="editing.icon">
+              <option value="bulb">{{ t('groups.icon_bulb') }}</option>
+              <option value="plug">{{ t('groups.icon_plug') }}</option>
+              <option value="strip">{{ t('groups.icon_strip') }}</option>
+              <option value="fan">{{ t('groups.icon_fan') }}</option>
+              <option value="switch">{{ t('groups.icon_switch') }}</option>
+              <option value="layers">{{ t('groups.icon_layers') }}</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <div class="label">{{ t('groups.room') }}</div>
+          <input class="input" x-model="editing.room" placeholder="{{ t('groups.room_placeholder') }}">
+        </div>
+
+        <div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+          <div class="mb-2 text-xs font-semibold text-slate-500 uppercase">{{ t('groups.appearance_section') }}</div>
+          <p class="mb-2 text-xs text-slate-500">{{ t('groups.appearance_hint') }}</p>
+          <div class="grid gap-2 sm:grid-cols-2">
+            <div>
+              <div class="label">{{ t('groups.tile_style') }}</div>
+              <select class="input" x-model="editing.render_as">
+                <option value="default">{{ t('groups.render_default') }}</option>
+                <option value="bulb">{{ t('groups.render_bulb') }}</option>
+                <option value="plug">{{ t('groups.render_plug') }}</option>
+              </select>
+            </div>
+            <div>
+              <div class="label">{{ t('groups.overlay_icon') }}</div>
+              <select class="input" x-model="editing.overlay_icon">
+                <option value="layers">{{ t('groups.overlay_layers') }}</option>
+                <option value="copy">{{ t('groups.overlay_copy') }}</option>
+                <option value="hub">{{ t('groups.overlay_hub') }}</option>
+                <option value="devices">{{ t('groups.overlay_devices') }}</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="label" x-text="t('groups.members_count', { n: editing.device_ids.length })"></div>
+          <div class="max-h-72 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700">
+            <template x-for="d in data.devices" :key="d.id">
+              <label class="flex cursor-pointer items-center gap-2 border-b border-slate-100 p-2 last:border-b-0 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800">
+                <input type="checkbox" class="rounded" :checked="editing.device_ids.includes(d.id)" @change="toggleDevice(d.id)">
+                <span class="flex-1 truncate" x-text="d.custom_name || d.tapo_alias || d.device_id"></span>
+                <span class="text-xs text-slate-500" x-text="(d.room || '—') + ' · ' + d.kind"></span>
+              </label>
+            </template>
+          </div>
+        </div>
+
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" class="btn-ghost" @click="editing = null">{{ t('common.cancel') }}</button>
+          <button type="submit" class="btn-primary" :disabled="busy || !editing.name.trim()">
+            <span x-show="busy" class="inline-flex" x-html="spinnerSvg(14)"></span>
+            <span x-text="busy ? t('common.saving') : t('common.save')"></span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </template>
+</div>
+{% endblock %}

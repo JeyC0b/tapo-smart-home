@@ -1,5 +1,20 @@
-node_modules
-.svelte-kit
-build
+# secrets / local config
 .env
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# frontend build tooling (the built CSS in tapo/static/css is committed)
+node_modules/
+frontend/node_modules/
+
+# leftovers of the former SvelteKit app
+.svelte-kit/
+build/
+
 *.log

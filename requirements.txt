@@ -1,0 +1,13 @@
+# Runtime dependencies (Python >= 3.11), pinned. Same list as pyproject.toml.
+#   python -m venv .venv && .venv/bin/pip install -r requirements.txt
+fastapi==0.166.0
+starlette==1.10.0
+uvicorn==0.56.0
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+aiomysql==0.3.2
+PyMySQL==1.2.4
+aiohttp==3.14.5
+anyio==4.16.0
+python-dotenv==1.2.4
+python-kasa==0.13.0

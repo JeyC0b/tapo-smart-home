@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block title %}{{ t('logs.title') }} · Tapo Smart Home{% endblock %}
+{% block scripts %}<script src="{{ static_url('js/pages/logs.js') }}"></script>{% endblock %}
+{% block content %}
+<div x-data="logsPage" x-cloak>
+  <div class="mb-4 flex items-center justify-between">
+    <h1 class="text-2xl font-bold">{{ t('logs.title') }}</h1>
+    <div class="flex items-center gap-2">
+      <label class="flex items-center gap-1 text-xs text-slate-500">
+        <input type="checkbox" class="rounded" x-model="autoRefresh">{{ t('logs.auto_refresh') }}
+      </label>
+      <button class="btn-ghost" @click="refresh()" aria-label="{{ t('common.refresh') }}" title="{{ t('common.refresh') }}">
+        <span x-html="loading ? spinnerSvg(14) : iconSvg('refresh', 14)"></span>
+      </button>
+    </div>
+  </div>
+
+  <form class="card mb-3 grid gap-2 sm:grid-cols-5" @submit.prevent="applyFilters()">
+    <div>
+      <div class="label">{{ t('logs.level') }}</div>
+      <select class="input" x-model="level">
+        <option value="">{{ t('logs.all') }}</option>
+        <option value="debug">debug</option>
+        <option value="info">info</option>
+        <option value="warn">warn</option>
+        <option value="error">error</option>
+      </select>
+    </div>
+    <div>
+      <div class="label">{{ t('logs.source') }}</div>
+      <select class="input" x-model="source">
+        <option value="">{{ t('logs.all') }}</option>
+        <template x-for="src in data.sources" :key="src">
+          <option :value="src" x-text="src" :selected="src === source"></option>
+        </template>
+      </select>
+    </div>
+    <div class="sm:col-span-2">
+      <div class="label">{{ t('logs.search_message') }}</div>
+      <input class="input" type="search" placeholder="{{ t('logs.search_placeholder') }}" x-model="qStr">
+    </div>
+    <div>
+      <div class="label">{{ t('logs.page_size') }}</div>
+      <select class="input" x-model.number="pageSize">
+        <option value="20">20</option>
+        <option value="50">50</option>
+        <option value="100">100</option>
+        <option value="200">200</option>
+        <option value="500">500</option>
+      </select>
+    </div>
+    <div class="flex items-end gap-2 sm:col-span-5">
+      <button type="submit" class="btn-primary">{{ icon('search', 14) }}{{ t('logs.apply_filter') }}</button>
+      <button type="button" class="btn-ghost" @click="resetFilters()">{{ t('logs.clear') }}</button>
+      <div class="ml-auto self-center text-xs text-slate-500"
+           x-text="t('logs.total_records', { total: data.total, page: data.page, pages: data.totalPages })"></div>
+    </div>
+  </form>
+
+  <div class="card overflow-x-auto">
+    <table class="w-full text-sm">
+      <thead class="text-left text-xs text-slate-500 uppercase">
+        <tr>
+          <th class="py-1 pr-2">{{ t('logs.col_time') }}</th>
+          <th class="pr-2">{{ t('logs.col_level') }}</th>
+          <th class="pr-2">{{ t('logs.col_source') }}</th>
+          <th>{{ t('logs.col_message') }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <template x-for="l in data.logs" :key="l.id">
+          <tr class="border-t border-slate-100 align-top transition-colors hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/40">
+            <td class="py-1 pr-3 font-mono text-xs whitespace-nowrap text-slate-500" x-text="fmtDateTime(l.created_at)"></td>
+            <td class="pr-3"><span :class="levelClass(l.level)" x-text="l.level"></span></td>
+            <td class="pr-3 text-xs text-slate-500" x-text="l.source"></td>
+            <td>
+              <div class="flex items-start justify-between gap-2">
+                <div class="break-words" x-text="l.message"></div>
+                <button type="button" x-show="l.meta" class="shrink-0 text-xs text-brand-500 hover:underline"
+                        aria-label="{{ t('logs.detail_aria') }}" @click="toggleMeta(l.id)"
+                        x-text="expanded[l.id] ? t('logs.hide_detail') : t('logs.show_detail')"></button>
+              </div>
+              <template x-if="l.meta && expanded[l.id]">
+                <pre class="mt-1 rounded-sm bg-slate-100 p-2 text-[11px] whitespace-pre-wrap text-slate-700 dark:bg-slate-800 dark:text-slate-200" x-text="fmtMeta(l.meta)"></pre>
+              </template>
+            </td>
+          </tr>
+        </template>
+      </tbody>
+    </table>
+    <div x-show="data.logs.length === 0" class="py-4 text-center text-slate-500">{{ t('logs.empty_filter') }}</div>
+  </div>
+
+  <div x-show="data.totalPages > 1" class="mt-3 flex flex-wrap items-center justify-center gap-1">
+    <button class="btn-ghost text-xs" :disabled="data.page <= 1" @click="gotoPage(1)">«</button>
+    <button class="btn-ghost text-xs" :disabled="data.page <= 1" @click="gotoPage(data.page - 1)">‹</button>
+    <template x-for="(p, idx) in pages" :key="p">
+      <span class="contents">
+        <span x-show="idx > 0 && p - pages[idx - 1] > 1" class="px-1 text-slate-400">…</span>
+        <button class="btn-ghost text-xs" :class="p === data.page ? 'bg-brand-600! text-white!' : ''"
+                @click="gotoPage(p)" x-text="p"></button>
+      </span>
+    </template>
+    <button class="btn-ghost text-xs" :disabled="data.page >= data.totalPages" @click="gotoPage(data.page + 1)">›</button>
+    <button class="btn-ghost text-xs" :disabled="data.page >= data.totalPages" @click="gotoPage(data.totalPages)">»</button>
+  </div>
+</div>
+{% endblock %}

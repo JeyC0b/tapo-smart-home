@@ -1,0 +1,5 @@
+# Tests and lint: .venv/bin/pip install -r requirements-dev.txt
+-r requirements.txt
+pytest==9.2.0
+ruff==0.17.6
+httpx==0.29.0

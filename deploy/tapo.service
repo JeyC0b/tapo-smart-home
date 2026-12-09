@@ -1,0 +1,33 @@
+# systemd unit for the Tapo dashboard.
+#   sudo cp deploy/tapo.service /etc/systemd/system/tapo.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now tapo
+#
+# The scheduler (polling, rules, timers) runs inside this process:
+# never run a second instance, and stop the old Node.js app before starting this one.
+
+[Unit]
+Description=Tapo smart-home dashboard
+After=network-online.target mariadb.service mysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# A dedicated, unprivileged user that can read /data/tapo/app/.env
+User=tapo
+Group=tapo
+WorkingDirectory=/data/tapo/app
+ExecStart=/data/tapo/app/.venv/bin/python -m tapo serve
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5
+# Give running device commands a moment to finish on stop/restart.
+TimeoutStopSec=20
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

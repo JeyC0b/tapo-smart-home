@@ -259,7 +259,7 @@ INSERT IGNORE INTO app_settings (k,v) VALUES
 -- ---- Dashboard widgets.
 CREATE TABLE IF NOT EXISTS app_widgets (
   id           INT AUTO_INCREMENT PRIMARY KEY,
-  kind         ENUM('device','sensor','http','label','spacer','group','line') NOT NULL,
+  kind         ENUM('device','sensor','http','label','spacer','group','line','chart') NOT NULL,
   title        VARCHAR(128) NULL,
   config       JSON NULL,                -- type-specific: url, json_path, refresh_seconds, suffix, color, fontSize, device_id, group_id…
   pos_x        INT NOT NULL DEFAULT 0,   -- 0..11 (12-column /widgets editor grid)
@@ -279,6 +279,15 @@ CREATE TABLE IF NOT EXISTS app_widgets (
   cache_error  VARCHAR(512) NULL,
   created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX idx_pos (pos_y, pos_x)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ---- Recorded values for charts (HTTP/API widgets: series_key 'widget:<id>').
+CREATE TABLE IF NOT EXISTS app_history (
+  series_key  VARCHAR(64) NOT NULL,
+  recorded_at DATETIME    NOT NULL,
+  value       DOUBLE      NOT NULL,
+  PRIMARY KEY (series_key, recorded_at),
+  INDEX idx_recorded (recorded_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ---- Device groups (one button toggles many devices, like the Tapo app).
