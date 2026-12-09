@@ -1,0 +1,17 @@
+{
+  "name": "tapo-dashboard-frontend",
+  "private": true,
+  "description": "Build tooling for the dashboard's CSS and vendored Alpine.js. Not needed at runtime — the built files are committed under tapo/static/.",
+  "scripts": {
+    "build": "npm run build:css && npm run vendor",
+    "build:css": "tailwindcss -i ./app.css -o ../tapo/static/css/app.css --minify",
+    "watch:css": "tailwindcss -i ./app.css -o ../tapo/static/css/app.css --watch",
+    "vendor": "node ./vendor.mjs"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.3.5",
+    "@tailwindcss/forms": "0.5.11",
+    "alpinejs": "3.17.6",
+    "tailwindcss": "4.3.5"
+  }
+}

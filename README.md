@@ -1,355 +1,257 @@
-﻿# 🔥 Tapo Smart-Home Dashboard
+# Tapo Smart-Home Dashboard
 
-> A self-hosted, open-source web dashboard for **TP-Link Tapo** smart-home devices.  
-> Control plugs, bulbs, LED strips, hubs, temperature/humidity sensors, motion detectors, door/window contacts, and fans — all from one beautiful UI.
+> A self-hosted web dashboard and automation server for **TP-Link Tapo / Kasa** smart-home devices.
+> Control plugs, switches, bulbs, LED strips, fans and hubs, watch temperature / humidity sensors,
+> motion detectors and door contacts, chart their history, and automate everything with rules and timers.
 
-Built with **SvelteKit 2 + Svelte 5**, **MySQL**, and **[python-kasa](https://github.com/python-kasa/python-kasa)** as the device communication layer.
-
----
-
-## 📸 Screenshots
+Built with **Python 3.11+**, **FastAPI**, **Jinja2 + Alpine.js**, **Tailwind CSS 4**, **MySQL / MariaDB**
+and **[python-kasa](https://github.com/python-kasa/python-kasa)**: one process, no build step at runtime.
 
 | Home dashboard | Devices | Rules editor |
 |---|---|---|
 | ![Home](docs/home.png) | ![Devices](docs/devices.png) | ![Rules](docs/rules.png) |
 
----
-
-## ✨ Features
+## Features
 
 | Area | Details |
 |---|---|
-| **Home dashboard** | Drag-and-drop responsive grid (desktop) / stacked list (mobile); fully customisable per user |
-| **Devices** | Auto-discover via hub IP, import & rename, room assignment, online/offline tracking, energy monitoring |
-| **Groups** | Logical device groups with shared on/off/brightness/colour/fan controls |
-| **Automation rules** | Time- and sensor-based rules with multi-step actions, priorities, and hysteresis support |
-| **Timers** | One-shot and repeating scheduled actions; vacation/random-window mode; automatic retry when a device is temporarily unreachable |
-| **Widgets** | Custom dashboard tiles: device state, group toggle, sensor readings, HTTP data fetch, label, spacer, divider |
-| **Logs** | Structured log viewer (debug / info / warn / error) with filtering and pagination |
-| **Auth** | Single-admin password; guests see only the dashboard and may control individually allowed devices — every management page and configuration endpoint is admin-only |
-| **Themes** | Light / dark, persisted per browser |
-| **Language** | English + Czech UI, persisted per browser via cookie |
+| **Home dashboard** | Drag-and-drop grid on desktop, stacked list on mobile; devices, groups and widgets as tiles |
+| **Devices** | Hub / network discovery, import, rename, rooms, sticky online/offline tracking, energy monitoring |
+| **Groups** | One button for many devices, shared brightness / colour / countdown controls |
+| **Rules** | Device-metric and HTTP-API conditions combined with AND/OR, multi-step action chains with waits, priorities, dependencies; ON wins over OFF |
+| **Timers** | One-shot and repeating, "on for N minutes", multi-device, vacation / presence simulation, retries for devices that are briefly offline |
+| **Widgets** | Device state, sensor, group toggle, HTTP/JSON value, label, spacer, divider, and **charts** |
+| **Charts** | History of HTTP widget values (e.g. the outdoor temperature from a weather API) and of device metrics (temperature, humidity, power, share of time switched on); 6 h to 1 year, step back in time, night shading, min / max with their times |
+| **Logs** | Filterable log viewer with auto-refresh |
+| **Access** | One admin password; guests see the dashboard and may control only the devices you allow |
+| **UI** | Light / dark theme, English and Czech |
 
----
-
-## 🏗 Architecture
+## Architecture
 
 ```
-Browser  (SvelteKit SSR + client hydration)
-    │
-    │  REST API (JSON)
-    ▼
-SvelteKit Node.js server
-    ├── MySQL ── app_hubs, app_devices, app_rules, app_timers, app_widgets …
-    └── child_process ── scripts/kasa_bridge.py ── python-kasa library
+Browser ── server-rendered pages (Jinja2) + Alpine.js, JSON REST API under /api/*
+   │
+   ▼
+python -m tapo serve   (uvicorn + FastAPI, ONE long-running process)
+   ├── aiomysql pool ── MySQL / MariaDB (all tables prefixed app_)
+   ├── python-kasa (in-process) ── Tapo / Kasa devices on the LAN
+   └── background scheduler (asyncio tasks in the same process)
+         • polls the hubs (interval from Settings, min 30 s) → app_devices + app_readings
+         • evaluates the rules after every poll
+         • runs due timers                     (every 10 s)
+         • refreshes HTTP widgets → app_history (every 15 s, per widget interval)
+         • prunes old logs, readings and chart history (hourly)
 ```
 
-A **background scheduler** runs inside the Node process and every `POLL_INTERVAL_SECONDS`:
+The scheduler lives inside the web server process, so **exactly one instance** of the app may run
+against a database. Two instances would poll and switch the devices twice.
 
-1. Polls all enabled hubs in parallel and upserts live state into `app_devices`.
-2. Appends a reading snapshot to `app_readings` (history).
-3. Runs the **rule engine** — each rule votes ON/OFF; **ON wins over OFF**; dependencies can force additional targets on.
-4. Fires due timers and re-queues repeating ones.
+## Requirements
 
----
-
-## 📋 Requirements
-
-| Dependency | Minimum version |
+| Dependency | Version |
 |---|---|
-| Node.js | 20 LTS |
-| MySQL / MariaDB | 8.0 / 10.6 |
-| Python | 3.10 |
-| python-kasa | 0.10.2 |
+| Python | 3.11 or newer |
+| MySQL / MariaDB | 8.0 / 10.6 or newer |
+| Node.js | only to rebuild the CSS after changing templates (not needed to run the app) |
 
----
+Python packages are pinned in [`requirements.txt`](requirements.txt).
 
-## 🚀 Installation
-
-### 1. Clone the repository
+## Installation
 
 ```bash
 git clone https://github.com/YOUR_USERNAME/tapo-smart-home.git
 cd tapo-smart-home
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env        # then edit the DB_* values
 ```
 
-### 2. Create the database
-
-```bash
-mysql -u root -p -e "CREATE DATABASE tapo CHARACTER SET utf8mb4;"
-```
-
-The tables themselves are created in step 6 by `npm run db:migrate`, once `.env` holds the
-connection details.
-
-Then create a dedicated MySQL user:
+Create the database and a user for the app:
 
 ```sql
-CREATE USER 'tapo'@'localhost' IDENTIFIED BY 'yourpassword';
+CREATE DATABASE tapo CHARACTER SET utf8mb4;
+CREATE USER 'tapo'@'localhost' IDENTIFIED BY 'a-strong-password';
 GRANT ALL PRIVILEGES ON tapo.* TO 'tapo'@'localhost';
-FLUSH PRIVILEGES;
 ```
 
-### 3. Install Python dependencies (python-kasa)
-
-The app communicates with Tapo devices through `scripts/kasa_bridge.py`, which requires **python-kasa** and its dependencies.  
-Install them into a local `python-libs/` directory — no system-wide pip install or virtual environment activation needed at runtime:
+Create or upgrade the tables, then start the server:
 
 ```bash
-# Create the target directory
-mkdir python-libs
-
-# Download python-kasa 0.10.2 and all dependencies into it
-pip install python-kasa==0.10.2 --target ./python-libs --no-compile
+.venv/bin/python -m tapo migrate          # safe to re-run; --dry-run only prints the SQL
+.venv/bin/python -m tapo serve            # http://localhost:3000
 ```
 
-> **Why `--target ./python-libs`?**  
-> The bridge script adds this folder to `sys.path` at startup via the `PYTHON_LIBS` env variable.  
-> This isolates the dependencies from your system Python and avoids needing to activate a virtual environment every time the app runs.
+First run in the browser:
 
-**Verify:**
+1. A setup dialog asks for an **admin password**.
+2. **Settings**: enter the Tapo account e-mail and password once (used for discovery and new hubs).
+3. **Devices**: scan the network and add the hubs and devices it finds (or add one by its IP address),
+   then rename them and assign rooms.
+4. Optionally create **Groups**, **Rules**, **Timers** and **Widgets**, then arrange the **Home** tiles.
+
+## Command line
 
 ```bash
-python3 -c "import sys; sys.path.insert(0, './python-libs'); import kasa; print(kasa.__version__)"
-# Expected output: 0.10.2
+python -m tapo serve [--host H] [--port P] [--access-log]   # web server + scheduler (default command)
+python -m tapo migrate [--only v13] [--dry-run]              # schema + migrations
+python -m tapo check-hub <id|ip>                             # read-only connection test of a hub
+python -m tapo set-password [--clear]                        # set or remove the admin password
 ```
 
-**Alternative — use a virtual environment instead:**
+## Configuration
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install python-kasa==0.10.2
+All settings are environment variables, optionally read from `.env` next to `pyproject.toml`
+(a real environment variable wins). See [`.env.example`](.env.example) for the full list:
+the database connection, `HOST` / `PORT`, `FORWARDED_ALLOW_IPS` and `COOKIE_SECURE` for a reverse proxy,
+`SCHEDULER_ENABLED`, `POLL_INTERVAL_SECONDS` (a fallback; the value saved in **Settings** wins) and
+`CONSOLE_LOG_LEVEL`.
+
+Everything else is edited on the **Settings** page and stored in the database: poll interval,
+offline threshold, rule engine on/off, timer retry windows, how long readings and chart history
+are kept, log level and default language.
+
+### Development safety switches
+
+`TAPO_DRY_RUN=1` runs every request in a database transaction that is rolled back, simulates all
+device commands and does not start the scheduler. Use it to try the UI against a real database.
+`TAPO_SIMULATE_DEVICES=1` only simulates the device commands. **Never enable either in production.**
+
+## Charts
+
+Create a widget of type **Chart (history)** on the **Widgets** page, or click the chart button
+of an HTTP widget, and add up to six series:
+
+- **HTTP widget**: every refresh of the widget stores its numeric value (at most once a minute)
+  in `app_history`. This happens on the server, also when nobody has the page open. Untick
+  *Record values for charts* in the HTTP widget to opt out. The history of a widget starts with
+  its first refresh by this version of the app.
+- **Device metric**: temperature, humidity, power or the share of time switched on, taken from
+  the regular device polling (`app_readings`).
+
+The chart aggregates in SQL into at most about 400 buckets (5 minutes for 24 h, 30 minutes for
+7 days, and so on). It keeps the minimum and maximum of every bucket, so night lows are never
+averaged away. How long the data is kept is set under **Settings → History & charts**
+(defaults: 30 days of device readings, 365 days of HTTP widget values; `0` keeps everything).
+
+New kinds of data plug into `tapo/history.py` (`SOURCES`): a source describes a series
+(name, unit, decimals) and returns its bucketed points.
+
+## Production deployment
+
+The app runs as the systemd unit [`deploy/tapo.service`](deploy/tapo.service) (user `tapo`, one
+process, behind nginx with HTTPS) in this layout:
+
+```
+/data/app/tapo/
+├── app/              an export of one commit of this repository (.deployed names it)
+├── venv/             virtualenv with requirements.txt
+├── tapo.env          DB_* and the other settings from .env.example (root:tapo 0640)
+├── tapo-update.sh    the update script (deploy/tapo-update.sh)
+├── app.prev/         the previous version, for --rollback (venv.prev/ when the packages changed)
+└── backups/          database dumps taken before migrations (the last 3)
 ```
 
-Then set `PYTHON_BIN=.venv/bin/python3` (Windows: `.venv\Scripts\python.exe`) in your `.env` and leave `PYTHON_LIBS` empty.
-
-### 4. Configure the environment
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env`:
-
-```ini
-# MySQL connection
-DB_HOST=127.0.0.1
-DB_PORT=3306
-DB_USER=tapo
-DB_PASSWORD=yourpassword
-DB_NAME=tapo
-
-# Python bridge
-PYTHON_BIN=python3                 # or an absolute path / venv path
-KASA_BRIDGE=./scripts/kasa_bridge.py
-PYTHON_LIBS=./python-libs          # path to the python-kasa install (step 3)
-
-# Background scheduler
-POLL_INTERVAL_SECONDS=180          # how often hubs are polled (seconds)
-RULES_ENABLED=true
-```
-
-### 5. Install Node.js dependencies
-
-```bash
-npm install
-```
-
-### 6. Create the tables
-
-```bash
-npm run db:migrate
-```
-
-### 7. Start (development mode)
-
-```bash
-npm run dev
-```
-
-Open **http://localhost:5173** in your browser.
-
-### 8. First-run setup in the UI
-
-1. A **setup dialog** appears — choose an admin password.
-2. Go to **Settings → Hubs** → add a hub (IP address + Tapo account e-mail & password).  
-   The app calls `kasa_bridge.py discover` to verify the connection.
-3. Go to **Devices** → click **Import from hubs**, then rename devices and assign rooms.
-4. Optionally create **Groups**, **Rules**, **Timers**, and **Widgets**.
-5. Drag tiles onto the **Home** dashboard — or use the **+** picker to add widget tiles.
-
----
-
-## 🏭 Production deployment
-
-### Build
-
-```bash
-npm run build
-```
-
-### Run
-
-```bash
-node build/index.js
-```
-
-The scheduler starts automatically on the first HTTP request.
-
-> **Important:** the scheduler requires a persistent, long-lived Node process.  
-> It will **not** work in serverless environments (Vercel, Cloudflare Workers, etc.).
-
-### Recommended: pm2
-
-```bash
-npm install -g pm2
-pm2 start build/index.js --name tapo
-pm2 save
-pm2 startup   # follow the printed instructions to enable auto-start on reboot
-```
-
-Create a `pm2` ecosystem file for a cleaner setup:
-
-```js
-// ecosystem.config.cjs
-module.exports = {
-  apps: [{
-    name: 'tapo',
-    script: 'build/index.js',
-    cwd: '/path/to/tapo-smart-home',
-    env_file: '.env',
-    restart_delay: 5000,
-    max_restarts: 10
-  }]
-};
-```
-
-```bash
-pm2 start ecosystem.config.cjs
-```
-
-### Reverse proxy (nginx example)
+**New installation:** unpack the repository into `app/`, create the virtualenv
+(`python3 -m venv venv && venv/bin/pip install -r app/requirements.txt`), write `tapo.env`, run
+`venv/bin/python -m tapo migrate` from `app/`, install the unit (adjust user and paths), then put a
+reverse proxy with HTTPS in front of it and set `COOKIE_SECURE=1`:
 
 ```nginx
-server {
-    listen 80;
-    server_name tapo.yourdomain.com;
-
-    location / {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
+location / {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
 
-Add a TLS certificate with [Certbot](https://certbot.eff.org/) (`certbot --nginx`).
-
----
-
-## ⏱ Timer reliability
-
-Smart-home devices drop off the network. When a scheduled action cannot reach its device,
-the timer is **not** thrown away:
-
-- The task stays *pending* and is retried with a backoff (30 s → 1 min → 2 min → 5 min)
-  until the device answers or its retry window expires.
-- The **auto switch-off** of an "on for N minutes" timer gets a much longer window
-  (24 h by default). Leaving a plug on is a state the user never asked for, so the app keeps
-  chasing it; the countdown starts from the moment the device actually switched.
-- A repeating timer queues its next occurrence **regardless of whether this run succeeded**,
-  so one Wi-Fi hiccup can no longer end a daily schedule.
-- A schedule missed while the server was down fires **once**, at its next future slot —
-  it does not replay every missed occurrence.
-
-Both windows are configurable under **Settings → Timer reliability** (`0` = do not retry).
-
----
-
-## 🔒 Security notes
-
-- Tapo credentials are stored **per hub in the database** — never in source code or `.env`.
-- All database queries use **parameterised statements** (`mysql2`).
-- The HTTP widget proxy and background cache block **private/loopback IP ranges** (SSRF protection).
-- Deploy behind a **reverse proxy with HTTPS** — the app does not terminate TLS itself.
-- Without the admin password everything is open by design (first-run state). Once it is set,
-  guests can reach only the dashboard and the per-device control endpoints; hub IPs, the Tapo
-  account e-mail, rules, timers and widget definitions are not served to them.
-- `kasa_bridge.py` receives the Tapo password as a CLI argument, which is visible in process listings (`ps`). Run under a dedicated, unprivileged system user for additional isolation.
-
----
-
-## 🗄 Database
-
-`db/schema.sql` creates all tables for a **fresh install**; `db/migrations/*.sql` upgrade an
-existing one. Both are applied by:
+**Updating** to the current commit, from the repository root on the development machine:
 
 ```bash
-npm run db:migrate
+git archive --format=tar HEAD | ssh root@SERVER /data/app/tapo/tapo-update.sh "$(git rev-parse --short HEAD) main"
 ```
 
-Every statement is idempotent (`CREATE TABLE IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`,
-`INSERT IGNORE`), so the command is safe to re-run after every `git pull` — and safe to run
-against a brand-new database too. Add `-- --only v12` to apply a single migration.
+[`tapo-update.sh`](deploy/tapo-update.sh) unpacks the tree next to the running version, builds a
+new virtualenv only when `requirements.txt` changed, starts the new version in a dry-run sandbox
+on port 3999 and then switches `tapo.service` over. If the new version does not answer within
+60 s, the previous one is put back. When `db/` changed, it prints the migration SQL and stops:
+review it and run the same command with `--migrate` added (the database is dumped to `backups/`
+first). Migrations run before the switch, so they must keep the running version working.
+`tapo-update.sh --rollback` on the server switches back to the previous version. The script
+updates itself from `deploy/`; a changed unit file is only reported, install it by hand.
 
-Key tables: `app_hubs`, `app_devices`, `app_readings`, `app_rules`, `app_rule_conditions`, `app_dependencies`, `app_timers`, `app_timer_runs`, `app_widgets`, `app_groups`, `app_group_members`, `app_logs`, `app_settings`, `app_admin_sessions`.
+### Upgrading from the SvelteKit version (1.x)
 
----
+The database is shared and upgraded in place. Rules, timers, widgets, devices, the admin
+password (same scrypt format) and the logs all carry over.
 
-## 📁 Project structure
+1. Back up the database (`mysqldump tapo > tapo-before-2.0.sql`).
+2. **Stop the old Node process first** (`systemctl stop tapo`). Two servers would both poll and
+   switch the devices.
+3. Install the Python app as above, with the same `DB_*` values in `.env`.
+4. Run `python -m tapo migrate --dry-run` to review the SQL, then `python -m tapo migrate`.
+   This adds the `chart` widget type and the `app_history` table, and repairs divider widgets
+   whose type was blanked by an earlier re-run of an old migration.
+5. Start the service. The app no longer needs the vendored `python-libs/` folder or `scripts/kasa_bridge.py`.
 
-```
-tapo-smart-home/
-├── db/
-│   ├── schema.sql              # Full schema for fresh installs
-│   └── migrations/             # Incremental upgrade scripts
-├── python-libs/                # ← created by pip install --target (not in git)
-│   └── kasa/ …                 # python-kasa 0.10.2 + all dependencies
-├── scripts/
-│   └── kasa_bridge.py          # Python ↔ python-kasa bridge (spawned by Node)
-├── src/
-│   ├── hooks.server.ts         # Scheduler bootstrap + auth/RBAC middleware
-│   ├── lib/
-│   │   ├── i18n/               # Translation files (en.json, cs.json)
-│   │   ├── server/             # DB helpers, poller, rule engine, scheduler, auth
-│   │   ├── types.ts            # Shared TypeScript types
-│   │   └── ui/                 # Reusable Svelte components (DeviceCard, GroupCard …)
-│   └── routes/
-│       ├── +layout.svelte      # App shell (nav, auth modal, theme switcher)
-│       ├── +page.svelte        # Home dashboard (widget grid)
-│       ├── api/                # REST API endpoints
-│       ├── devices/            # Device management page
-│       ├── groups/             # Group management page
-│       ├── rules/              # Automation rule editor
-│       ├── settings/           # App settings (hubs, credentials, logging)
-│       ├── timers/             # Scheduled timers page
-│       ├── widgets/            # Widget editor page
-│       └── logs/               # Log viewer page
-├── .env.example                # Environment variable template
-└── package.json
+## Development
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+TAPO_DRY_RUN=1 .venv/bin/python -m tapo serve      # safe UI testing
+.venv/bin/python -m pytest                         # unit tests (no database needed)
+.venv/bin/python -m ruff check tapo tests          # lint
 ```
 
----
+The CSS is built with Tailwind CSS 4 from [`frontend/app.css`](frontend/app.css). The result
+(`tapo/static/css/app.css`) is committed, so Node.js is only needed when templates or scripts
+start using new utility classes:
 
-## 🤝 Contributing
+```bash
+cd frontend && npm ci && npm run build      # or: npm run watch:css
+```
 
-Pull requests are welcome! For major changes, please open an issue first.
+The same `npm run build` also copies Alpine.js to `tapo/static/vendor/`.
 
-1. Fork the repo and create your branch from `main`.
-2. Run `npm run check` to verify there are no TypeScript errors.
-3. Open a pull request with a clear description of your changes.
+### Project layout
 
----
+```
+tapo/
+├── __main__.py         command line (serve, migrate, check-hub, set-password)
+├── config.py           environment / .env
+├── db.py               aiomysql pool, transactions, dry-run scope
+├── kasa_service.py     python-kasa: discovery, status snapshots, commands
+├── poller.py           polling into app_devices / app_readings, command paths
+├── scheduler.py        background loops (poll, rules, timers, widgets, retention)
+├── rules.py            rule engine
+├── tasks.py            timers
+├── history.py          chart series
+├── widget_cache.py     HTTP widget values
+├── net_guard.py        SSRF-safe fetching of user-supplied URLs
+├── auth.py             admin password, sessions, which requests guests may make
+├── migrate.py          schema + migrations runner
+├── i18n/               en.json, cs.json
+├── web/                FastAPI app, page routes, REST API (web/api/*)
+├── templates/          Jinja2 pages and partials (Alpine.js components)
+└── static/             js/, css/app.css (built), vendor/alpine.min.js
+db/schema.sql           fresh install
+db/migrations/          upgrades (idempotent)
+frontend/               Tailwind source and build scripts
+tests/                  pytest unit tests
+deploy/                 systemd unit, server update script
+```
 
-## 📄 License
+## Security notes
+
+- Tapo credentials are stored per hub in the database, never in source code or `.env`.
+- All database queries are parameterised.
+- URLs of HTTP widgets and rule HTTP sources may only use http(s). They are refused when they
+  resolve to private, loopback or link-local addresses (SSRF protection, checked again on every redirect).
+- Before an admin password is set everything is open (first-run state). Afterwards guests see
+  only the dashboard and may control the devices that allow guest control; hubs, the Tapo account,
+  rules, timers and widget definitions are admin-only.
+- Serve the app behind HTTPS and keep `.env` readable by the service user only.
+
+## License
 
 [MIT](LICENSE)
-
----
-
-<p align="center">
-  Made with ❤️ for TP-Link Tapo users who want full local control of their smart home.
-</p>

@@ -1,0 +1,104 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/forms";
+
+/* Classes are collected from the templates and the page scripts. */
+@source "../tapo/templates";
+@source "../tapo/static/js";
+
+/* Dark mode follows the `dark` class on <html> (per-browser theme cookie). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-brand-50: #eff6ff;
+  --color-brand-100: #dbeafe;
+  --color-brand-200: #bfdbfe;
+  --color-brand-300: #93c5fd;
+  --color-brand-400: #60a5fa;
+  --color-brand-500: #3b82f6;
+  --color-brand-600: #2563eb;
+  --color-brand-700: #1d4ed8;
+  --color-brand-800: #1e40af;
+  --color-brand-900: #1e3a8a;
+}
+
+@layer base {
+  /* Tailwind 3 defaults the UI was designed with. */
+  *, ::after, ::before, ::backdrop, ::file-selector-button {
+    border-color: var(--color-slate-200, currentColor);
+  }
+  button:not(:disabled), [role="button"]:not(:disabled) { cursor: pointer; }
+  input::placeholder, textarea::placeholder { color: var(--color-slate-400); }
+  [x-cloak] { display: none !important; }
+}
+
+@utility card {
+  @apply rounded-2xl border border-slate-200 bg-white p-4 shadow-xs transition duration-150 dark:border-slate-800 dark:bg-slate-900;
+}
+/* Lift on hover — for cards that merely react to the pointer. */
+@utility card-hover {
+  @apply hover:border-slate-300 hover:shadow-md dark:hover:border-slate-700;
+}
+/* …and for cards that are themselves a button. */
+@utility card-click {
+  @apply card-hover cursor-pointer hover:border-brand-400 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-brand-500 active:scale-[0.99] dark:hover:border-brand-500;
+}
+
+@utility btn {
+  @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition duration-150 focus:outline-hidden focus:ring-2 focus:ring-offset-2 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100 dark:focus:ring-offset-slate-950;
+}
+@utility btn-primary {
+  @apply btn bg-brand-600 text-white hover:bg-brand-700 hover:shadow-md focus:ring-brand-500;
+}
+@utility btn-ghost {
+  @apply btn bg-slate-100 text-slate-800 hover:bg-slate-200 focus:ring-slate-400 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700;
+}
+@utility btn-danger {
+  @apply btn bg-rose-600 text-white hover:bg-rose-700 hover:shadow-md focus:ring-rose-500;
+}
+@utility btn-icon {
+  @apply inline-flex h-9 w-9 items-center justify-center rounded-xl text-slate-600 transition hover:bg-slate-100 active:scale-90 dark:text-slate-300 dark:hover:bg-slate-800;
+}
+
+/* On/off pill used by device and group cards. */
+@utility toggle-pill {
+  @apply relative h-9 w-16 shrink-0 rounded-full transition duration-150;
+}
+@utility toggle-pill-active {
+  @apply cursor-pointer hover:ring-4 hover:ring-brand-500/25 active:scale-95;
+}
+@utility toggle-knob {
+  @apply absolute top-1 flex h-7 w-7 items-center justify-center rounded-full bg-white shadow-sm transition-all;
+}
+
+/* Covers a tile while its command is running. */
+@utility busy-overlay {
+  @apply absolute inset-0 z-20 flex items-center justify-center rounded-2xl bg-white/60 text-slate-600 dark:bg-slate-950/60 dark:text-slate-300;
+}
+
+@utility input {
+  @apply block w-full rounded-xl border-slate-300 bg-white text-sm shadow-xs transition focus:border-brand-500 focus:ring-brand-500 dark:border-slate-700 dark:bg-slate-900;
+}
+@utility label {
+  @apply text-xs font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400;
+}
+@utility badge {
+  @apply inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium;
+}
+@utility badge-on {
+  @apply badge bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300;
+}
+@utility badge-off {
+  @apply badge bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300;
+}
+@utility badge-warn {
+  @apply badge bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300;
+}
+@utility badge-err {
+  @apply badge bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300;
+}
+
+/* Respect the OS "reduce motion" setting: keep the feedback, drop the movement. */
+@media (prefers-reduced-motion: reduce) {
+  .btn:active, .card-click:active, .toggle-pill-active:active { transform: none; }
+  .animate-spin { animation-duration: 2s; }
+}

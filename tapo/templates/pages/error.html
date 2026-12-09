@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}{{ status }} · Tapo Smart Home{% endblock %}
+{% block content %}
+<div class="mx-auto max-w-md py-16 text-center">
+  <div class="text-5xl font-black text-slate-300 dark:text-slate-700">{{ status }}</div>
+  <p class="mt-3 text-slate-600 dark:text-slate-300">
+    {% if status == 404 %}{{ t('errors.not_found') }}{% else %}{{ t('errors.internal') }}{% endif %}
+  </p>
+  <a href="/" class="btn-primary mt-6">{{ icon('home', 16) }}{{ t('nav.home') }}</a>
+</div>
+{% endblock %}

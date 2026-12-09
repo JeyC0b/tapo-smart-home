@@ -1,0 +1,3 @@
+# The app runs on Linux: LF in checkouts and in `git archive` exports (deploy/tapo-update.sh).
+* text=auto eol=lf
+*.png binary

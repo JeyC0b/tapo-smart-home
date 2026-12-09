@@ -1,0 +1,526 @@
+{% extends "base.html" %}
+{% from "partials/widget_tile.html" import widget_tile %}
+{% block title %}{{ t('widgets.title') }} · Tapo Smart Home{% endblock %}
+{% block scripts %}
+<script src="{{ static_url('js/widget-tile.js') }}"></script>
+<script src="{{ static_url('js/chart.js') }}"></script>
+<script src="{{ static_url('js/pages/widgets.js') }}"></script>
+{% endblock %}
+{% block content %}
+{% set size_opts = [('sm', 'widgets.size_sm'), ('md', 'widgets.size_md'), ('lg', 'widgets.size_lg'), ('xl', 'widgets.size_xl'),
+                    ('2xl', 'widgets.size_2xl'), ('3xl', 'widgets.size_3xl'), ('4xl', 'widgets.size_4xl'), ('5xl', 'widgets.size_5xl')] %}
+{% set align_opts = [('left', 'widgets.align_left'), ('center', 'widgets.align_center'), ('right', 'widgets.align_right')] %}
+{% set weight_opts = [('normal', 'widgets.weight_normal'), ('bold', 'widgets.weight_bold'), ('black', 'widgets.weight_black')] %}
+{% set color_opts = [('default', 'widgets.color_default'), ('muted', 'widgets.color_muted'), ('success', 'widgets.color_success'),
+                     ('warn', 'widgets.color_warn'), ('error', 'widgets.color_error')] %}
+{% macro options(items) %}{% for value, key in items %}<option value="{{ value }}">{{ t(key) }}</option>{% endfor %}{% endmacro %}
+<div x-data="widgetsPage" x-cloak>
+  <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+    <div>
+      <h1 class="text-2xl font-bold">{{ t('widgets.title') }}</h1>
+      <p class="text-sm text-slate-500">
+        {{ t('widgets.intro') }} <a href="/" class="underline">{{ t('widgets.home_link') }}</a> {{ t('widgets.intro_suffix') }}
+      </p>
+    </div>
+    {% if is_admin %}
+    <button type="button" class="btn-primary gap-1" @click="startCreate()">
+      {{ icon('plus', 14) }}{{ t('widgets.new_widget') }}
+    </button>
+    {% endif %}
+  </div>
+
+  <div x-show="data.widgets.length === 0" class="card text-center text-slate-500">{{ t('widgets.empty') }}</div>
+
+  <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+    <template x-for="w in data.widgets" :key="w.id">
+      <div class="card card-hover">
+        <div class="mb-2 flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="truncate text-sm font-semibold" x-text="w.title || t('widgets.untitled')"></div>
+            <div class="text-xs text-slate-500">
+              <span x-text="w.kind"></span>
+              <span x-show="w.on_home" class="ml-1 text-emerald-600">· {{ t('widgets.on_home') }}</span>
+              <span x-show="!w.enabled" class="ml-1 text-rose-500">· {{ t('widgets.disabled') }}</span>
+            </div>
+          </div>
+          {% if is_admin %}
+          <div class="flex gap-1">
+            <button type="button" x-show="w.kind === 'http'" class="btn-ghost text-xs" @click="startChartFor(w)"
+                    title="{{ t('widgets.make_chart') }}" aria-label="{{ t('widgets.make_chart') }}">{{ icon('chart', 12) }}</button>
+            <button type="button" class="btn-ghost text-xs" @click="toggleHome(w)"
+                    :title="w.on_home ? t('widgets.remove_from_home') : t('widgets.add_to_home')"
+                    :aria-label="w.on_home ? t('widgets.remove_from_home') : t('widgets.add_to_home')"
+                    x-html="iconSvg(w.on_home ? 'eye-off' : 'eye', 12)"></button>
+            <button type="button" class="btn-ghost text-xs" @click="startEdit(w)"
+                    title="{{ t('common.edit') }}" aria-label="{{ t('common.edit') }}">{{ icon('edit', 12) }}</button>
+            <button type="button" class="btn-danger text-xs" @click="del(w)"
+                    title="{{ t('common.delete') }}" aria-label="{{ t('common.delete') }}">{{ icon('trash', 12) }}</button>
+          </div>
+          {% endif %}
+        </div>
+        <div class="flex items-stretch justify-center rounded-lg border border-dashed border-slate-300 bg-slate-50/40 dark:border-slate-700 dark:bg-slate-900/40"
+             :class="w.kind === 'chart' ? 'h-64' : 'h-40'">
+          {{ widget_tile('w', 'data.devices', 'httpData[w.id]', 'previewGroupState(w.config)', 'previewGroupConfig(w.config)') }}
+        </div>
+      </div>
+    </template>
+  </div>
+
+  {# ------------------------------------------------------------------ editor #}
+  <template x-if="editing">
+    <div class="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-2 sm:p-4"
+         role="dialog" aria-modal="true" aria-labelledby="widget-editor-title"
+         @click.self="cancelEdit()" @keydown.escape.window="cancelEdit()">
+      <div class="my-4 max-h-[92vh] w-full max-w-3xl space-y-4 overflow-y-auto rounded-2xl bg-white p-4 shadow-xl sm:p-5 dark:bg-slate-900">
+        <h2 id="widget-editor-title" class="text-lg font-bold" x-text="draft.id ? t('widgets.edit_widget') : t('widgets.new_widget')"></h2>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <div class="label">{{ t('widgets.type') }}</div>
+            <select class="input" :value="draft.kind" :disabled="!!draft.id" @change="changeKind($event.target.value)">
+              <option value="label">{{ t('widgets.type_label') }}</option>
+              <option value="device">{{ t('widgets.type_device') }}</option>
+              <option value="group">{{ t('widgets.type_group') }}</option>
+              <option value="sensor">{{ t('widgets.type_sensor') }}</option>
+              <option value="http">{{ t('widgets.type_http') }}</option>
+              <option value="chart">{{ t('widgets.type_chart') }}</option>
+              <option value="spacer">{{ t('widgets.type_spacer') }}</option>
+              <option value="line">{{ t('widgets.type_line') }}</option>
+            </select>
+          </div>
+          <div>
+            <div class="label">{{ t('widgets.title_optional') }}</div>
+            <input class="input" x-model="draft.title">
+          </div>
+        </div>
+
+        {# General rendering options (everything except spacer). #}
+        <template x-if="draft.kind !== 'spacer'">
+          <div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <div class="mb-2 text-xs font-semibold text-slate-500 uppercase">{{ t('widgets.appearance') }}</div>
+            <div class="grid gap-3 sm:grid-cols-3">
+              <label class="flex items-center gap-2 text-sm">
+                <input type="checkbox" class="rounded-sm" x-model="draft.config.show_title">
+                <span>{{ t('widgets.show_title') }}</span>
+              </label>
+              <div>
+                <div class="label">{{ t('widgets.title_size') }}</div>
+                <select class="input" x-model="draft.config.title_size">{{ options(size_opts) }}</select>
+              </div>
+              <div>
+                <div class="label">{{ t('widgets.title_align') }}</div>
+                <select class="input" x-model="draft.config.title_align">{{ options(align_opts) }}</select>
+              </div>
+              <div>
+                <div class="label">{{ t('widgets.title_weight') }}</div>
+                <select class="input" x-model="draft.config.title_weight">{{ options(weight_opts) }}</select>
+              </div>
+              <div>
+                <div class="label">{{ t('widgets.title_color') }}</div>
+                <select class="input" x-model="draft.config.title_color">{{ options(color_opts) }}</select>
+              </div>
+              <div x-show="draft.kind !== 'chart'">
+                <div class="label">{{ t('widgets.vertical_position') }}</div>
+                <select class="input" x-model="draft.config.vertical_align">
+                  <option value="top">{{ t('widgets.v_top') }}</option>
+                  <option value="middle">{{ t('widgets.v_middle') }}</option>
+                  <option value="bottom">{{ t('widgets.v_bottom') }}</option>
+                </select>
+              </div>
+            </div>
+            <template x-if="draft.kind !== 'label' && draft.kind !== 'chart'">
+              <div class="mt-3 grid gap-3 sm:grid-cols-3">
+                <div>
+                  <div class="label">{{ t('widgets.value_size') }}</div>
+                  <select class="input" x-model="draft.config.value_size">{{ options(size_opts) }}</select>
+                </div>
+                <div>
+                  <div class="label">{{ t('widgets.value_weight') }}</div>
+                  <select class="input" x-model="draft.config.value_weight">{{ options(weight_opts) }}</select>
+                </div>
+                <div>
+                  <div class="label">{{ t('widgets.value_color') }}</div>
+                  <select class="input" x-model="draft.config.value_color">{{ options(color_opts) }}</select>
+                </div>
+                <div class="sm:col-span-3">
+                  <div class="label">{{ t('widgets.value_align') }}</div>
+                  <select class="input" x-model="draft.config.align">{{ options(align_opts) }}</select>
+                </div>
+              </div>
+            </template>
+          </div>
+        </template>
+
+        {# Group #}
+        <template x-if="draft.kind === 'group'">
+          <div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <div class="mb-2 text-xs font-semibold text-slate-500 uppercase">{{ t('widgets.section_group') }}</div>
+            <div>
+              <div class="label">{{ t('widgets.select_group') }}</div>
+              <select class="input" x-model.number="draft.config.group_id">
+                <option value="">{{ t('common.select_placeholder') }}</option>
+                <template x-for="g in data.groups" :key="g.id">
+                  <option :value="g.id" x-text="groupLabel(g)"></option>
+                </template>
+              </select>
+            </div>
+            <p x-show="!data.groups.length" class="mt-2 text-xs text-slate-500">
+              {{ t('widgets.no_groups_hint') }} <a href="/groups" class="underline">{{ t('widgets.groups_link') }}</a>.
+            </p>
+            <div class="mt-3">
+              <div class="label">{{ t('widgets.state_display') }}</div>
+              <select class="input" x-model="draft.config.state_display">
+                <option value="icon">{{ t('widgets.state_icon_only') }}</option>
+                <option value="text">{{ t('widgets.state_text_only') }}</option>
+                <option value="both">{{ t('widgets.state_both') }}</option>
+              </select>
+            </div>
+            <label class="mt-3 flex items-center gap-2 text-sm">
+              <input type="checkbox" class="rounded-sm" x-model="draft.config.show_meta">
+              <span>{{ t('widgets.show_meta_group') }}</span>
+            </label>
+          </div>
+        </template>
+
+        {# Device / sensor #}
+        <template x-if="draft.kind === 'device' || draft.kind === 'sensor'">
+          <div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <div class="mb-2 text-xs font-semibold text-slate-500 uppercase">{{ t('widgets.section_device') }}</div>
+            <div>
+              <div class="label">{{ t('widgets.select_device') }}</div>
+              <select class="input" x-model.number="draft.config.device_id">
+                <option value="">{{ t('common.select_placeholder') }}</option>
+                <template x-for="d in data.devices" :key="d.id">
+                  <option :value="d.id" x-text="deviceLabel(d)"></option>
+                </template>
+              </select>
+            </div>
+            <div x-show="draft.kind === 'device'" class="mt-3">
+              <div class="label">{{ t('widgets.state_display') }}</div>
+              <select class="input" x-model="draft.config.state_display">
+                <option value="icon">{{ t('widgets.state_icon_only') }}</option>
+                <option value="text">{{ t('widgets.state_text_only') }}</option>
+                <option value="both">{{ t('widgets.state_both') }}</option>
+              </select>
+            </div>
+            <div x-show="draft.kind === 'sensor'" class="mt-3">
+              <div class="label">{{ t('widgets.primary_value') }}</div>
+              <select class="input" x-model="draft.config.primary">
+                <option value="temperature">{{ t('widgets.primary_temperature') }}</option>
+                <option value="humidity">{{ t('widgets.primary_humidity') }}</option>
+                <option value="battery">{{ t('widgets.primary_battery') }}</option>
+              </select>
+            </div>
+            <label class="mt-3 flex items-center gap-2 text-sm">
+              <input type="checkbox" class="rounded-sm" x-model="draft.config.show_meta">
+              <span>{{ t('widgets.show_meta_device') }}</span>
+            </label>
+          </div>
+        </template>
+
+        {# HTTP / API #}
+        <template x-if="draft.kind === 'http'">
+          <div class="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <div class="text-xs font-semibold text-slate-500 uppercase">{{ t('widgets.section_api') }}</div>
+            <div class="grid gap-3 sm:grid-cols-3">
+              <div class="sm:col-span-2">
+                <div class="label">{{ t('widgets.url') }}</div>
+                <input class="input" type="url" placeholder="https://api.example.com/x" x-model="draft.config.url">
+              </div>
+              <div>
+                <div class="label">{{ t('widgets.method') }}</div>
+                <select class="input" x-model="draft.config.method">
+                  <option value="GET">GET</option>
+                  <option value="POST">POST</option>
+                </select>
+              </div>
+            </div>
+            <div x-show="draft.config.method === 'POST'" class="grid gap-3 sm:grid-cols-3">
+              <div>
+                <div class="label">{{ t('widgets.content_type') }}</div>
+                <input class="input" placeholder="application/json" x-model="draft.config.post_content_type">
+              </div>
+              <div class="sm:col-span-2">
+                <div class="label">{{ t('widgets.request_body') }}</div>
+                <textarea class="input min-h-[60px]" placeholder="{&quot;key&quot;:&quot;value&quot;}" x-model="draft.config.post_body"></textarea>
+              </div>
+            </div>
+            <div class="grid gap-3 sm:grid-cols-3">
+              <div>
+                <div class="label">{{ t('widgets.json_path') }}</div>
+                <input class="input" placeholder="main.temp" x-model="draft.config.json_path">
+              </div>
+              <div>
+                <div class="label">{{ t('widgets.refresh_seconds') }}</div>
+                <input class="input" type="number" min="5" x-model.number="draft.config.refresh_seconds">
+              </div>
+              <div>
+                <div class="label">{{ t('widgets.decimals') }}</div>
+                <input class="input" type="number" min="0" max="6" x-model.number="draft.config.decimals">
+              </div>
+            </div>
+            <label class="flex items-start gap-2 text-sm">
+              <input type="checkbox" class="mt-0.5 rounded-sm" x-model="draft.config.record_history">
+              <span>{{ t('widgets.record_history') }}
+                <span class="block text-xs text-slate-500">{{ t('widgets.record_history_hint') }}</span></span>
+            </label>
+
+            <div class="pt-2 text-xs font-semibold text-slate-500 uppercase">{{ t('widgets.value_appearance') }}</div>
+            <div class="grid gap-3 sm:grid-cols-3">
+              <div>
+                <div class="label">{{ t('widgets.layout') }}</div>
+                <select class="input" x-model="draft.config.layout">
+                  <option value="inline">{{ t('widgets.layout_inline') }}</option>
+                  <option value="sensor">{{ t('widgets.layout_sensor') }}</option>
+                </select>
+              </div>
+              <label class="flex items-end gap-2 pb-2 text-sm">
+                <input type="checkbox" class="rounded-sm" x-model="draft.config.show_name">
+                <span>{{ t('widgets.show_name_sensor') }}</span>
+              </label>
+              <label class="flex items-end gap-2 pb-2 text-sm">
+                <input type="checkbox" class="rounded-sm" x-model="draft.config.show_refresh_time">
+                <span>{{ t('widgets.show_refresh_time') }}</span>
+              </label>
+            </div>
+
+            <div class="pt-2 text-xs font-semibold text-slate-500 uppercase">{{ t('widgets.prefix') }}</div>
+            <div class="grid gap-3 sm:grid-cols-4">
+              <input class="input" placeholder="" x-model="draft.config.prefix">
+              <select class="input" x-model="draft.config.prefix_size">{{ options(size_opts) }}</select>
+              <select class="input" x-model="draft.config.prefix_weight">{{ options(weight_opts) }}</select>
+              <select class="input" x-model="draft.config.prefix_color">{{ options(color_opts) }}</select>
+            </div>
+
+            <div class="pt-2 text-xs font-semibold text-slate-500 uppercase">{{ t('widgets.suffix') }}</div>
+            <div class="grid gap-3 sm:grid-cols-4">
+              <input class="input" placeholder=" °C" x-model="draft.config.suffix">
+              <select class="input" x-model="draft.config.suffix_size">{{ options(size_opts) }}</select>
+              <select class="input" x-model="draft.config.suffix_weight">{{ options(weight_opts) }}</select>
+              <select class="input" x-model="draft.config.suffix_color">{{ options(color_opts) }}</select>
+            </div>
+
+            <p class="text-xs text-slate-500">{{ t('widgets.http_hint') }}</p>
+          </div>
+        </template>
+
+        {# Chart: data series + period / display options #}
+        <template x-if="draft.kind === 'chart'">
+          <div class="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs font-semibold text-slate-500 uppercase">{{ t('widgets.chart_series') }}</div>
+              <div class="flex flex-wrap gap-1">
+                <button type="button" class="btn-ghost gap-1 text-xs" :disabled="seriesFull" @click="addSeries('widget')">
+                  {{ icon('plus', 12) }}{{ t('widgets.chart_add_widget') }}</button>
+                <button type="button" class="btn-ghost gap-1 text-xs" :disabled="seriesFull" @click="addSeries('device')">
+                  {{ icon('plus', 12) }}{{ t('widgets.chart_add_device') }}</button>
+              </div>
+            </div>
+            <p x-show="!(draft.config.series || []).length" class="text-sm text-slate-500">{{ t('widgets.chart_no_series') }}</p>
+            <template x-for="(s, i) in (draft.config.series || [])" :key="i">
+              <div class="grid items-end gap-2 rounded-lg bg-slate-50 p-2 sm:grid-cols-12 dark:bg-slate-800/50">
+                <template x-if="s.source === 'widget'">
+                  <div class="sm:col-span-5">
+                    <div class="label">{{ t('widgets.chart_source_widget') }}</div>
+                    <select class="input" x-model.number="s.widget_id">
+                      <option value="">{{ t('common.select_dash') }}</option>
+                      <template x-for="hw in httpWidgets" :key="hw.id">
+                        <option :value="hw.id" x-text="hw.title || ('#' + hw.id)"></option>
+                      </template>
+                    </select>
+                  </div>
+                </template>
+                <template x-if="s.source === 'device'">
+                  <div class="grid gap-2 sm:col-span-5 sm:grid-cols-2">
+                    <div>
+                      <div class="label">{{ t('widgets.chart_source_device') }}</div>
+                      <select class="input" x-model.number="s.device_id" @change="fixMetric(s)">
+                        <option value="">{{ t('common.select_dash') }}</option>
+                        <template x-for="d in chartDevices" :key="d.id">
+                          <option :value="d.id" x-text="deviceLabel(d)"></option>
+                        </template>
+                      </select>
+                    </div>
+                    <div>
+                      <div class="label">{{ t('widgets.chart_metric') }}</div>
+                      <select class="input" x-model="s.metric">
+                        <template x-for="m in metricsFor(s.device_id)" :key="m">
+                          <option :value="m" x-text="t('chart.metric_' + m)"></option>
+                        </template>
+                      </select>
+                    </div>
+                  </div>
+                </template>
+                <div class="sm:col-span-4">
+                  <div class="label">{{ t('widgets.chart_label') }}</div>
+                  <input class="input" maxlength="64" x-model="s.label" :placeholder="seriesPlaceholder(s)">
+                </div>
+                <div class="sm:col-span-1">
+                  <div class="label">{{ t('widgets.color') }}</div>
+                  <input type="color" class="h-9 w-full min-w-10 cursor-pointer rounded-lg border border-slate-200 bg-transparent p-0.5 dark:border-slate-700"
+                         x-model="s.color" :aria-label="t('widgets.color')">
+                </div>
+                <div class="flex justify-end gap-1 sm:col-span-2">
+                  <button type="button" class="btn-ghost p-1.5!" :disabled="i === 0" @click="moveSeries(i, -1)"
+                          title="{{ t('widgets.move_up') }}" aria-label="{{ t('widgets.move_up') }}">{{ icon('arrow-up', 12) }}</button>
+                  <button type="button" class="btn-ghost p-1.5!" :disabled="i === draft.config.series.length - 1" @click="moveSeries(i, 1)"
+                          title="{{ t('widgets.move_down') }}" aria-label="{{ t('widgets.move_down') }}">{{ icon('arrow-down', 12) }}</button>
+                  <button type="button" class="btn-danger p-1.5!" @click="removeSeries(i)"
+                          title="{{ t('common.remove') }}" aria-label="{{ t('common.remove') }}">{{ icon('trash', 12) }}</button>
+                </div>
+              </div>
+            </template>
+
+            <div class="grid gap-3 sm:grid-cols-3">
+              <div>
+                <div class="label">{{ t('widgets.chart_range') }}</div>
+                <select class="input" x-model="draft.config.range">
+                  {% for k in ['6h', '24h', '48h', '7d', '30d', '365d'] %}<option value="{{ k }}">{{ t('chart.range_long_' ~ k) }}</option>{% endfor %}
+                </select>
+              </div>
+              <div>
+                <div class="label">{{ t('widgets.chart_y_min') }}</div>
+                <input class="input" type="number" step="any" x-model.number="draft.config.y_min" placeholder="{{ t('widgets.chart_auto') }}">
+              </div>
+              <div>
+                <div class="label">{{ t('widgets.chart_y_max') }}</div>
+                <input class="input" type="number" step="any" x-model.number="draft.config.y_max" placeholder="{{ t('widgets.chart_auto') }}">
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+              <label class="flex items-center gap-2">
+                <input type="checkbox" class="rounded-sm" x-model="draft.config.show_night"> {{ t('widgets.chart_night') }}
+              </label>
+              <div x-show="draft.config.show_night" class="flex items-center gap-2">
+                <span>{{ t('widgets.chart_night_from') }}</span>
+                <input class="input w-20" type="number" min="0" max="23" x-model.number="draft.config.night_from" aria-label="{{ t('widgets.chart_night_from') }}">
+                <span>{{ t('widgets.chart_night_to') }}</span>
+                <input class="input w-20" type="number" min="0" max="23" x-model.number="draft.config.night_to" aria-label="{{ t('widgets.chart_night_to') }}">
+                <span class="text-slate-500">{{ t('widgets.chart_hours') }}</span>
+              </div>
+            </div>
+            <div class="flex flex-wrap gap-x-4 gap-y-2 text-sm">
+              <label class="flex items-center gap-2">
+                <input type="checkbox" class="rounded-sm" x-model="draft.config.show_band"> {{ t('widgets.chart_band') }}
+              </label>
+              <label class="flex items-center gap-2">
+                <input type="checkbox" class="rounded-sm" x-model="draft.config.show_stats"> {{ t('widgets.chart_stats') }}
+              </label>
+            </div>
+            <p class="text-xs text-slate-500">{{ t('widgets.chart_hint') }}</p>
+          </div>
+        </template>
+
+        {# Label: rich items #}
+        <template x-if="draft.kind === 'label'">
+          <div class="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <div class="flex items-center justify-between">
+              <div class="text-xs font-semibold text-slate-500 uppercase">{{ t('widgets.items') }}</div>
+              <div class="flex gap-1">
+                <button type="button" class="btn-ghost text-xs" @click="addItem('text')">{{ t('widgets.add_text') }}</button>
+                <button type="button" class="btn-ghost text-xs" @click="addItem('divider')">{{ t('widgets.add_line') }}</button>
+                <button type="button" class="btn-ghost text-xs" @click="addItem('spacer')">{{ t('widgets.add_spacer') }}</button>
+              </div>
+            </div>
+            <p x-show="!(draft.config.items || []).length" class="text-sm text-slate-500">{{ t('widgets.no_items') }}</p>
+            <template x-for="(it, i) in (draft.config.items || [])" :key="i">
+              <div class="rounded-lg border border-slate-200 p-2 dark:border-slate-700">
+                <div class="mb-2 flex items-center justify-between">
+                  <div class="text-xs font-semibold text-slate-500 uppercase" x-text="t('widgets.item_' + it.type)"></div>
+                  <div class="flex gap-1">
+                    <button type="button" class="btn-ghost text-xs" :disabled="i === 0" @click="moveItem(i, -1)" title="{{ t('widgets.move_up') }}" aria-label="{{ t('widgets.move_up') }}">{{ icon('chevron-up', 12) }}</button>
+                    <button type="button" class="btn-ghost text-xs" :disabled="i === draft.config.items.length - 1" @click="moveItem(i, 1)" title="{{ t('widgets.move_down') }}" aria-label="{{ t('widgets.move_down') }}">{{ icon('chevron-down', 12) }}</button>
+                    <button type="button" class="btn-danger text-xs" @click="removeItem(i)" aria-label="{{ t('common.remove') }}">{{ icon('trash', 12) }}</button>
+                  </div>
+                </div>
+                <template x-if="it.type === 'text'">
+                  <div class="grid gap-2 sm:grid-cols-2">
+                    <div class="sm:col-span-2">
+                      <div class="label">{{ t('widgets.text') }}</div>
+                      <input class="input" x-model="it.text">
+                    </div>
+                    <div>
+                      <div class="label">{{ t('widgets.size') }}</div>
+                      <select class="input" x-model="it.size">{{ options(size_opts) }}</select>
+                    </div>
+                    <div>
+                      <div class="label">{{ t('widgets.weight') }}</div>
+                      <select class="input" x-model="it.weight">{{ options(weight_opts) }}</select>
+                    </div>
+                    <div>
+                      <div class="label">{{ t('widgets.align') }}</div>
+                      <select class="input" x-model="it.align">{{ options(align_opts) }}</select>
+                    </div>
+                    <div>
+                      <div class="label">{{ t('widgets.color') }}</div>
+                      <select class="input" x-model="it.color">{{ options(color_opts) }}</select>
+                    </div>
+                    <label class="flex items-end gap-2 pb-2 text-sm">
+                      <input type="checkbox" class="rounded-sm" x-model="it.italic">
+                      <span>{{ t('widgets.italic') }}</span>
+                    </label>
+                  </div>
+                </template>
+                <template x-if="it.type === 'spacer'">
+                  <div>
+                    <div class="label">{{ t('widgets.spacer_size') }}</div>
+                    <select class="input" x-model="it.size">
+                      <option value="sm">{{ t('widgets.spacer_sm') }}</option>
+                      <option value="md">{{ t('widgets.spacer_md') }}</option>
+                      <option value="lg">{{ t('widgets.spacer_lg') }}</option>
+                    </select>
+                  </div>
+                </template>
+              </div>
+            </template>
+          </div>
+        </template>
+
+        {# Line #}
+        <template x-if="draft.kind === 'line'">
+          <div class="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <div class="text-xs font-semibold text-slate-500 uppercase">{{ t('widgets.line_section') }}</div>
+            <div class="grid gap-3 sm:grid-cols-2">
+              <div>
+                <div class="label">{{ t('widgets.line_thickness') }}</div>
+                <select class="input" x-model="draft.config.line_thickness">
+                  <option value="thin">{{ t('widgets.line_thin') }}</option>
+                  <option value="medium">{{ t('widgets.line_medium') }}</option>
+                  <option value="thick">{{ t('widgets.line_thick') }}</option>
+                </select>
+              </div>
+              <div>
+                <div class="label">{{ t('widgets.line_color') }}</div>
+                <select class="input" x-model="draft.config.line_color">{{ options(color_opts) }}</select>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <label class="flex items-center gap-2 text-sm">
+          <input type="checkbox" class="rounded-sm" x-model="draft.enabled"> {{ t('widgets.enabled') }}
+        </label>
+
+        {# Live preview #}
+        <template x-if="draft.kind !== 'spacer'">
+          <div>
+            <div class="mb-1 text-xs font-semibold text-slate-500 uppercase">{{ t('widgets.preview') }}</div>
+            <div class="flex items-stretch rounded-xl border border-dashed border-slate-300 bg-slate-50/40 dark:border-slate-700 dark:bg-slate-900/40"
+                 :class="draft.kind === 'chart' ? 'h-72' : 'h-40'">
+              {{ widget_tile('draft', 'data.devices', 'draft.id ? httpData[draft.id] : null', 'previewGroupState(draft.config)', 'previewGroupConfig(draft.config)', 'true') }}
+            </div>
+          </div>
+        </template>
+
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" class="btn-ghost" @click="cancelEdit()">{{ t('common.cancel') }}</button>
+          <button type="button" class="btn-primary gap-1" @click="save()" :disabled="saving">
+            <span x-show="saving" x-html="spinnerSvg(14)"></span>
+            <span x-text="draft.id ? t('widgets.save') : t('widgets.create')"></span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </template>
+</div>
+{% endblock %}

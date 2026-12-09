@@ -1,0 +1,183 @@
+{% extends "base.html" %}
+{% from "partials/home_tile.html" import home_tile with context %}
+{% block title %}{{ t('home.title') }} · Tapo Smart Home{% endblock %}
+{% block scripts %}
+<script src="{{ static_url('js/widget-tile.js') }}"></script>
+<script src="{{ static_url('js/chart.js') }}"></script>
+<script src="{{ static_url('js/cards.js') }}"></script>
+<script src="{{ static_url('js/pages/home.js') }}"></script>
+{% endblock %}
+
+{% macro picker_button(click, title_expr, sub_html) %}
+<button type="button" :disabled="pickerBusy" @click="{{ click }}"
+        class="flex items-center justify-between gap-2 rounded-xl border border-slate-200 p-2 text-left transition hover:border-brand-400 hover:bg-slate-50 active:scale-[0.98] disabled:opacity-50 dark:border-slate-700 dark:hover:border-brand-500 dark:hover:bg-slate-800">
+  {{ caller() }}
+  <span class="inline-flex shrink-0 text-brand-600" x-html="pickerBusy ? spinnerSvg(14) : iconSvg('plus', 14)"></span>
+</button>
+{% endmacro %}
+
+{% block content %}
+<div x-data="homePage" x-cloak class="space-y-3" @changed="refresh()"
+     @pointermove.window="onPointerMove($event)" @pointerup.window="onPointerUp()" @pointercancel.window="onPointerUp()"
+     @keydown.escape.window="pickerOpen = null">
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <h1 class="text-2xl font-bold">{{ t('home.title') }}</h1>
+    <div class="flex flex-wrap gap-2">
+      {% if is_admin %}
+      <button type="button" class="btn-ghost text-sm" @click="pickerOpen = 'device'">
+        {{ icon('plus', 14) }}<span class="hidden sm:inline">{{ t('home.add_prefix') }}</span>{{ t('home.add_device') }}
+      </button>
+      <button type="button" class="btn-ghost text-sm" @click="pickerOpen = 'group'">
+        {{ icon('plus', 14) }}<span class="hidden sm:inline">{{ t('home.add_prefix') }}</span>{{ t('home.add_group') }}
+      </button>
+      <button type="button" class="btn-ghost text-sm" @click="pickerOpen = 'widget'">
+        {{ icon('plus', 14) }}<span class="hidden sm:inline">{{ t('home.add_prefix') }}</span>{{ t('home.add_widget') }}
+      </button>
+      <button type="button" class="btn-ghost text-sm" @click="editMode = !editMode">
+        <span x-show="editMode" class="inline-flex items-center gap-2">{{ icon('check', 14) }}{{ t('home.done') }}</span>
+        <span x-show="!editMode" class="inline-flex items-center gap-2">{{ icon('edit', 14) }}{{ t('home.rearrange') }}</span>
+      </button>
+      {% endif %}
+      <button type="button" class="btn-ghost text-sm" @click="refreshNow()" :disabled="refreshing">
+        <span class="inline-flex" x-html="refreshing ? spinnerSvg(14) : iconSvg('refresh', 14)"></span><span class="hidden sm:inline">{{ t('home.refresh') }}</span>
+      </button>
+    </div>
+  </div>
+
+  <div x-show="tiles.length === 0" class="card text-center text-slate-500">
+    {{ t('home.empty') }}{% if is_admin %} {{ t('home.empty_hint_admin') }}{% endif %}
+  </div>
+
+  <p x-show="editMode" class="rounded-md border border-amber-300 bg-amber-50 p-2 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
+    <span x-show="!isMobile">{{ icon('info', 12, 'inline') }} {{ t('home.edit_hint_desktop') }}</span>
+    <span x-show="isMobile">{{ t('home.edit_hint_mobile') }}</span>
+  </p>
+
+  <!-- Desktop: 12-column grid -->
+  <template x-if="!isMobile">
+    <div x-init="gridEl = $el" class="relative grid select-none" :style="gridStyle">
+      <template x-for="tile in tiles" :key="tileKey(tile)">
+        <div class="relative" :class="editMode ? 'cursor-move rounded-2xl ring-2 ring-brand-400/50' : ''" :style="tileStyle(tile)"
+             :role="editMode ? 'button' : 'presentation'" :tabindex="editMode ? 0 : null"
+             :aria-label="editMode ? t('home.tile.move') : null"
+             @pointerdown="onPointerDown($event, tile)" @keydown="editMode && onTileKey($event, tile)">
+          <div class="h-full" :class="editMode ? 'pointer-events-none' : ''">
+            {{ home_tile(False) }}
+          </div>
+          <template x-if="editMode">
+            <div>
+              <div class="absolute top-1 right-1 z-10 flex gap-0.5" role="toolbar" aria-label="{{ t('home.tile.controls') }}"
+                   @pointerdown.stop>
+                <button type="button" class="btn-ghost p-1!" title="{{ t('home.tile.narrower') }}" aria-label="{{ t('home.tile.narrower') }}"
+                        @click="resize(tile, -1, 0)">{{ icon('chevron-left', 12) }}</button>
+                <button type="button" class="btn-ghost p-1!" title="{{ t('home.tile.wider') }}" aria-label="{{ t('home.tile.wider') }}"
+                        @click="resize(tile, 1, 0)">{{ icon('chevron-right', 12) }}</button>
+                <button type="button" class="btn-ghost p-1!" title="{{ t('home.tile.shorter') }}" aria-label="{{ t('home.tile.shorter') }}"
+                        @click="resize(tile, 0, -1)">{{ icon('chevron-up', 12) }}</button>
+                <button type="button" class="btn-ghost p-1!" title="{{ t('home.tile.taller') }}" aria-label="{{ t('home.tile.taller') }}"
+                        @click="resize(tile, 0, 1)">{{ icon('chevron-down', 12) }}</button>
+                <button type="button" class="btn-danger p-1!" title="{{ t('home.tile.remove') }}" aria-label="{{ t('home.tile.remove') }}"
+                        @click="removeFromHome(tile)">{{ icon('trash', 12) }}</button>
+              </div>
+              <div class="absolute right-1 bottom-1 z-10 flex h-5 w-5 cursor-nwse-resize items-center justify-center rounded-sm bg-brand-500/20 text-brand-700 hover:bg-brand-500/40 dark:text-brand-300"
+                   role="button" tabindex="-1" aria-label="{{ t('home.tile.resize') }}" title="{{ t('home.tile.resize_title') }}"
+                   @pointerdown.stop.prevent="onResizePointerDown($event, tile)">{{ icon('grip-resize', 12) }}</div>
+            </div>
+          </template>
+        </div>
+      </template>
+      <div x-show="ghost.visible" class="pointer-events-none rounded-2xl border-2 border-dashed" :style="ghostStyle(ghost, ghost.x, ghost.y)"
+           :class="ghost.valid ? 'border-brand-400 bg-brand-400/10' : 'border-rose-500 bg-rose-500/10'"></div>
+      <div x-show="resizeGhost.visible" class="pointer-events-none rounded-2xl border-2 border-dashed"
+           :style="ghostStyle(resizeGhost, resizeStart.x, resizeStart.y)"
+           :class="resizeGhost.valid ? 'border-emerald-400 bg-emerald-400/10' : 'border-rose-500 bg-rose-500/10'"></div>
+    </div>
+  </template>
+
+  <!-- Mobile: one column, ordered like the desktop layout -->
+  <template x-if="isMobile">
+    <div class="flex flex-col gap-2">
+      <template x-for="tile in mobileTiles" :key="tileKey(tile)">
+        <div class="relative">
+          {{ home_tile(True) }}
+          <div x-show="editMode" class="absolute top-1 right-1 z-10 flex gap-0.5">
+            <button type="button" class="btn-danger p-1!" title="{{ t('home.tile.remove') }}" aria-label="{{ t('home.tile.remove') }}"
+                    @click="removeFromHome(tile)">{{ icon('trash', 12) }}</button>
+          </div>
+        </div>
+      </template>
+    </div>
+  </template>
+
+  {% if is_admin %}
+  <!-- Picker -->
+  <div x-show="pickerOpen" x-transition.opacity class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+       role="dialog" aria-modal="true" @click.self="pickerOpen = null">
+    <div class="max-h-[85vh] w-full max-w-2xl space-y-3 overflow-y-auto rounded-2xl bg-white p-5 shadow-xl dark:bg-slate-900">
+      <h2 class="text-lg font-bold">
+        <span x-show="pickerOpen === 'device'">{{ t('home.picker.add_device_to_home') }}</span>
+        <span x-show="pickerOpen === 'group'">{{ t('home.picker.add_group_to_home') }}</span>
+        <span x-show="pickerOpen === 'widget'">{{ t('home.picker.add_widget_to_home') }}</span>
+      </h2>
+
+      <div x-show="pickerOpen === 'device'">
+        <p x-show="availableDevices.length === 0" class="text-sm text-slate-500">{{ t('home.picker.all_devices_on_home') }}</p>
+        <div class="grid gap-2 sm:grid-cols-2">
+          <template x-for="d in availableDevices" :key="d.id">
+            {% call picker_button('addDeviceToHome(d)', '', '') %}
+            <div class="min-w-0">
+              <div class="truncate text-sm font-medium" x-text="nameOf(d)"></div>
+              <div class="text-[11px] text-slate-500" x-text="(d.room || t('common.unassigned')) + ' · ' + d.kind"></div>
+            </div>
+            {% endcall %}
+          </template>
+        </div>
+      </div>
+
+      <div x-show="pickerOpen === 'group'" class="space-y-3">
+        <p x-show="availableGroups.length === 0" class="text-sm text-slate-500">
+          {{ t('home.picker.no_groups') }} {{ t('home.picker.manage_groups') }} <a href="/groups" class="underline">{{ t('home.picker.groups_link_label') }}</a>.
+        </p>
+        <p x-show="availableGroups.length > 0" class="text-xs text-slate-500">
+          {{ t('home.picker.group_hint') }} <a href="/groups" class="underline">{{ t('home.picker.groups_link_label') }}</a>.
+        </p>
+        <div class="grid gap-2 sm:grid-cols-2">
+          <template x-for="g in availableGroups" :key="g.id">
+            {% call picker_button('addGroupToHome(g)', '', '') %}
+            <div class="flex min-w-0 items-center gap-2">
+              <span class="inline-flex shrink-0 text-slate-500" x-html="iconSvg(g.icon || 'layers', 18)"></span>
+              <div class="min-w-0">
+                <div class="truncate text-sm font-medium" x-text="g.name"></div>
+                <div class="text-[11px] text-slate-500"
+                     x-text="(g.room || t('common.unassigned')) + (g.config && g.config.render_as && g.config.render_as !== 'default' ? ' · ' + t('home.picker.appearance') + ': ' + g.config.render_as : '')"></div>
+              </div>
+            </div>
+            {% endcall %}
+          </template>
+        </div>
+      </div>
+
+      <div x-show="pickerOpen === 'widget'">
+        <p x-show="availableWidgets.length === 0" class="text-sm text-slate-500">
+          {{ t('home.picker.no_widgets') }} <a href="/widgets" class="underline">{{ t('home.picker.create_widget') }}</a>.
+        </p>
+        <div class="grid gap-2 sm:grid-cols-2">
+          <template x-for="w in availableWidgets" :key="w.id">
+            {% call picker_button('addWidgetToHome(w)', '', '') %}
+            <div class="min-w-0">
+              <div class="truncate text-sm font-medium" x-text="w.title || t('widgets.untitled')"></div>
+              <div class="text-[11px] text-slate-500" x-text="w.kind"></div>
+            </div>
+            {% endcall %}
+          </template>
+        </div>
+      </div>
+
+      <div class="flex justify-end pt-2">
+        <button type="button" class="btn-ghost" @click="pickerOpen = null">{{ t('common.close') }}</button>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
