@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import os
 import sys
 
 
@@ -14,10 +15,12 @@ def _serve(args: argparse.Namespace) -> int:
 
     from .config import config
 
+    host, port = args.host or config.host, args.port or config.port
+    os.environ["TAPO_LISTEN"] = f"{host}:{port}"  # the address the start-up log reports
     uvicorn.run(
         "tapo.web.app:app",
-        host=args.host or config.host,
-        port=args.port or config.port,
+        host=host,
+        port=port,
         workers=1,  # the scheduler must run exactly once
         proxy_headers=True,
         forwarded_allow_ips=config.forwarded_allow_ips,

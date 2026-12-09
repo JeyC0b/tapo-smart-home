@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlsplit
@@ -54,7 +55,8 @@ async def lifespan(app: FastAPI):
     elif config.simulate_devices:
         _log.warning("TAPO_SIMULATE_DEVICES=1 — device commands are simulated")
     try:
-        await log("info", "server", f"Tapo dashboard {__version__} started on {config.host}:{config.port}")
+        listen = os.environ.get("TAPO_LISTEN") or f"{config.host}:{config.port}"
+        await log("info", "server", f"Tapo dashboard {__version__} started on {listen}")
     except Exception:  # noqa: BLE001
         pass
     if config.scheduler_enabled:
