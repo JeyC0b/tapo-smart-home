@@ -27,6 +27,7 @@ import asyncio
 import base64
 import hashlib
 import logging
+import math
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -228,11 +229,16 @@ def _capabilities(dev: Device) -> dict[str, Any]:
     return caps
 
 
-def _num(v: Any) -> float | None:
+def _num(v: Any, digits: int) -> float | None:
+    """A finite number rounded to the scale of its DB column (DECIMAL(…, digits)), else None.
+
+    MariaDB would round extra decimals itself, but reports each one as a "Data truncated" warning.
+    """
     try:
-        return float(v) if v is not None else None
+        f = float(v) if v is not None else None
     except (TypeError, ValueError):
         return None
+    return round(f, digits) if f is not None and math.isfinite(f) else None
 
 
 def _serialize(dev: Device, parent_id: str | None = None) -> dict[str, Any]:
@@ -286,16 +292,16 @@ def _serialize(dev: Device, parent_id: str | None = None) -> dict[str, Any]:
     if "Energy" in mods:
         em = mods["Energy"]
         energy = {
-            "power_w": _num(_safe(lambda: em.current_consumption)),
-            "today_kwh": _num(_safe(lambda: em.consumption_today)),
-            "month_kwh": _num(_safe(lambda: em.consumption_this_month)),
+            "power_w": _num(_safe(lambda: em.current_consumption), 2),
+            "today_kwh": _num(_safe(lambda: em.consumption_today), 3),
+            "month_kwh": _num(_safe(lambda: em.consumption_this_month), 3),
         }
     elif "Emeter" in mods:
         em = mods["Emeter"]
         energy = {
-            "power_w": _num(_safe(lambda: em.status.power)),
-            "today_kwh": _num(_safe(lambda: em.consumption_today)),
-            "month_kwh": _num(_safe(lambda: em.consumption_this_month)),
+            "power_w": _num(_safe(lambda: em.status.power), 2),
+            "today_kwh": _num(_safe(lambda: em.consumption_today), 3),
+            "month_kwh": _num(_safe(lambda: em.consumption_this_month), 3),
         }
 
     dinfo = _safe(lambda: dev.device_info)
@@ -311,8 +317,8 @@ def _serialize(dev: Device, parent_id: str | None = None) -> dict[str, Any]:
         "device_type": str(_safe(lambda: dev.device_type, "") or ""),
         "mac": _safe(lambda: dev.mac),
         "rssi": _safe(lambda: dev.rssi),
-        "temperature": _num(temperature),
-        "humidity": _num(humidity),
+        "temperature": _num(temperature, 2),
+        "humidity": _num(humidity, 2),
         "state": state,
         "brightness": _safe(lambda: int(brightness)) if brightness is not None else None,
         "hsv": hsv_list,
