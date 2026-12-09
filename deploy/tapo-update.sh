@@ -90,7 +90,7 @@ SANDBOX=(--uid=tapo --gid=tapo -p EnvironmentFile="$T/tapo.env" -p WorkingDirect
 	-p PrivateTmp=yes -p ProtectSystem=strict -p ProtectHome=yes -p NoNewPrivileges=yes
 	-E PYTHONDONTWRITEBYTECODE=1)
 
-if ! diff -rq "$T/app/db" "$T/app.new/db" > /dev/null 2>&1; then
+if ! diff -rq -x "*.md" "$T/app/db" "$T/app.new/db" > /dev/null 2>&1; then
 	if [ "$MIGRATE" != --migrate ]; then
 		systemd-run --quiet --wait --pipe --collect "${SANDBOX[@]}" "$PY" -m tapo migrate --dry-run | tail -n 60
 		rm -rf "$T/app.new" "$T/venv.new"
@@ -106,6 +106,11 @@ if ! diff -rq "$T/app/db" "$T/app.new/db" > /dev/null 2>&1; then
 	systemd-run --quiet --wait --pipe --collect "${SANDBOX[@]}" "$PY" -m tapo migrate
 fi
 
+if curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:$TEST_PORT/"; then
+	rm -rf "$T/app.new" "$T/venv.new"
+	say "Port $TEST_PORT is already in use: nothing was switched."
+	exit 1
+fi
 say "test start of the new version (dry run, port $TEST_PORT)"
 systemctl reset-failed tapo-update-test.service 2> /dev/null || true
 systemd-run --quiet --collect --unit=tapo-update-test "${SANDBOX[@]}" -E TAPO_DRY_RUN=1 -E SCHEDULER_ENABLED=0 \
