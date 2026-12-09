@@ -1,33 +1,41 @@
-# systemd unit for the Tapo dashboard.
-#   sudo cp deploy/tapo.service /etc/systemd/system/tapo.service
-#   sudo systemctl daemon-reload && sudo systemctl enable --now tapo
+# systemd unit of the Tapo dashboard, as installed on the production server
+# (/etc/systemd/system/tapo.service; layout and updates: README.md, "Production deployment").
+#   install -m 644 deploy/tapo.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now tapo
 #
-# The scheduler (polling, rules, timers) runs inside this process:
-# never run a second instance, and stop the old Node.js app before starting this one.
+# The scheduler (polling, rules, timers) runs inside this one process: never start a second instance.
 
 [Unit]
-Description=Tapo smart-home dashboard
-After=network-online.target mariadb.service mysql.service
+Description=Tapo - řízení topení a zásuvek (aplikace tapo 2, Python)
+Documentation=file:///data/admin/README.md
+After=network-online.target mariadb.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-# A dedicated, unprivileged user that can read /data/tapo/app/.env
 User=tapo
 Group=tapo
-WorkingDirectory=/data/tapo/app
-ExecStart=/data/tapo/app/.venv/bin/python -m tapo serve
-Environment=PYTHONUNBUFFERED=1
-Restart=always
+WorkingDirectory=/data/app/tapo/app
+# DB_* and the other settings (.env.example); root:tapo 0640
+EnvironmentFile=/data/app/tapo/tapo.env
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/data/app/tapo/venv/bin/python -m tapo serve
+Restart=on-failure
 RestartSec=5
-# Give running device commands a moment to finish on stop/restart.
-TimeoutStopSec=20
-
-# Hardening
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=full
-ProtectHome=true
+TimeoutStopSec=15
+MemoryMax=768M
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

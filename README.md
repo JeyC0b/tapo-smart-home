@@ -1,4 +1,4 @@
-﻿# Tapo Smart-Home Dashboard
+# Tapo Smart-Home Dashboard
 
 > A self-hosted web dashboard and automation server for **TP-Link Tapo / Kasa** smart-home devices.
 > Control plugs, switches, bulbs, LED strips, fans and hubs, watch temperature / humidity sensors,
@@ -138,32 +138,47 @@ New kinds of data plug into `tapo/history.py` (`SOURCES`): a source describes a 
 
 ## Production deployment
 
-1. Install as above, e.g. into `/data/tapo/app`, and run `python -m tapo migrate`.
-2. Run the server as a service, either with systemd ([`deploy/tapo.service`](deploy/tapo.service)):
+The app runs as the systemd unit [`deploy/tapo.service`](deploy/tapo.service) (user `tapo`, one
+process, behind nginx with HTTPS) in this layout:
 
-   ```bash
-   sudo cp deploy/tapo.service /etc/systemd/system/tapo.service   # adjust User and paths first
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now tapo
-   journalctl -u tapo -f
-   ```
+```
+/data/app/tapo/
+├── app/              an export of one commit of this repository (.deployed names it)
+├── venv/             virtualenv with requirements.txt
+├── tapo.env          DB_* and the other settings from .env.example (root:tapo 0640)
+├── tapo-update.sh    the update script (deploy/tapo-update.sh)
+├── app.prev/         the previous version, for --rollback (venv.prev/ when the packages changed)
+└── backups/          database dumps taken before migrations (the last 3)
+```
 
-   or with pm2 ([`deploy/ecosystem.config.cjs`](deploy/ecosystem.config.cjs)):
+**New installation:** unpack the repository into `app/`, create the virtualenv
+(`python3 -m venv venv && venv/bin/pip install -r app/requirements.txt`), write `tapo.env`, run
+`venv/bin/python -m tapo migrate` from `app/`, install the unit (adjust user and paths), then put a
+reverse proxy with HTTPS in front of it and set `COOKIE_SECURE=1`:
 
-   ```bash
-   pm2 start deploy/ecosystem.config.cjs && pm2 save
-   ```
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
 
-3. Put a reverse proxy with HTTPS in front of it and set `COOKIE_SECURE=1`:
+**Updating** to the current commit, from the repository root on the development machine:
 
-   ```nginx
-   location / {
-       proxy_pass http://127.0.0.1:3000;
-       proxy_set_header Host $host;
-       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-       proxy_set_header X-Forwarded-Proto $scheme;
-   }
-   ```
+```bash
+git archive --format=tar HEAD | ssh root@SERVER /data/app/tapo/tapo-update.sh "$(git rev-parse --short HEAD) main"
+```
+
+[`tapo-update.sh`](deploy/tapo-update.sh) unpacks the tree next to the running version, builds a
+new virtualenv only when `requirements.txt` changed, starts the new version in a dry-run sandbox
+on port 3999 and then switches `tapo.service` over. If the new version does not answer within
+60 s, the previous one is put back. When `db/` changed, it prints the migration SQL and stops:
+review it and run the same command with `--migrate` added (the database is dumped to `backups/`
+first). Migrations run before the switch, so they must keep the running version working.
+`tapo-update.sh --rollback` on the server switches back to the previous version. The script
+updates itself from `deploy/`; a changed unit file is only reported, install it by hand.
 
 ### Upgrading from the SvelteKit version (1.x)
 
@@ -171,9 +186,8 @@ The database is shared and upgraded in place. Rules, timers, widgets, devices, t
 password (same scrypt format) and the logs all carry over.
 
 1. Back up the database (`mysqldump tapo > tapo-before-2.0.sql`).
-2. **Stop the old Node process first** (for example `systemctl stop tapo`, or
-   `pm2 stop tapo-heating-dev && pm2 delete tapo-heating-dev`). Two servers would both poll and switch
-   the devices.
+2. **Stop the old Node process first** (`systemctl stop tapo`). Two servers would both poll and
+   switch the devices.
 3. Install the Python app as above, with the same `DB_*` values in `.env`.
 4. Run `python -m tapo migrate --dry-run` to review the SQL, then `python -m tapo migrate`.
    This adds the `chart` widget type and the `app_history` table, and repairs divider widgets
@@ -224,7 +238,7 @@ db/schema.sql           fresh install
 db/migrations/          upgrades (idempotent)
 frontend/               Tailwind source and build scripts
 tests/                  pytest unit tests
-deploy/                 systemd unit, pm2 config
+deploy/                 systemd unit, server update script
 ```
 
 ## Security notes
