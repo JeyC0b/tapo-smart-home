@@ -43,8 +43,9 @@ from kasa.deviceconfig import (
     DeviceEncryptionType,
     DeviceFamily,
 )
-from kasa.exceptions import AuthenticationError, KasaException, UnsupportedDeviceError
+from kasa.exceptions import AuthenticationError, KasaException, SmartErrorCode, UnsupportedDeviceError
 
+from .config import config
 from .errors import DeviceCommandError
 
 _log = logging.getLogger("tapo.kasa")
@@ -52,12 +53,18 @@ _log = logging.getLogger("tapo.kasa")
 CONNECT_TIMEOUT = 10          # per request to the device
 STATUS_BUDGET = 90            # whole status() call incl. a reconnect
 COMMAND_BUDGET = 45           # whole command incl. verification
+QUEUE_BUDGET = 240            # waiting for other commands / a poll of the same host
+SCAN_BUDGET = 45              # reading everything a network scan found
+SCAN_PARALLEL = 8
+DEAD_SECS = 5                 # a host that just did not answer fails at once for this long
 PROBE_PORTS = (80, 443, 4433, 9999)
 PROBE_TIMEOUT = 2.5
 
 
 class DeviceUnreachable(KasaException):
     """No TCP port of the device answers — it is off, unplugged or the IP changed."""
+
+    kind = "unreachable"
 
 
 # ---------------------------------------------------------------- helpers
@@ -135,6 +142,17 @@ def _is_momentary(dev: Device) -> bool:
     return any(h in dt for h in _BUTTON_HINTS) or any(h in model for h in _BUTTON_HINTS)
 
 
+def _has_switch(dev: Device) -> bool:
+    """A real on/off state. python-kasa gives every device an `is_on`, hubs and sensors included."""
+    dt = _dtype(dev)
+    if not hasattr(dev, "is_on") or _is_momentary(dev) or "hub" in dt:
+        return False
+    if "camera" in dt or "doorbell" in dt:
+        return True  # privacy mode, not part of the device info
+    info = _safe(lambda: dev._info)  # SMART devices only; older Kasa devices all have a relay
+    return not (isinstance(info, dict) and info and "device_on" not in info)
+
+
 def _device_kind(dev: Device, is_child: bool = False) -> str:
     dt = _dtype(dev)
     model = _model(dev)
@@ -187,7 +205,7 @@ def _capabilities(dev: Device) -> dict[str, Any]:
     caps: dict[str, Any] = {
         "modules": list(mods.keys()),
         "features": list(feats.keys()),
-        "can_toggle": hasattr(dev, "is_on") and not momentary,
+        "can_toggle": _has_switch(dev),
         "is_momentary": momentary,
     }
     if "Brightness" in mods:
@@ -259,7 +277,7 @@ def _serialize(dev: Device, parent_id: str | None = None) -> dict[str, Any]:
         humidity = info.get("Humidity") or info.get("Current Humidity")
 
     state = None
-    if hasattr(dev, "is_on") and not _is_momentary(dev):
+    if _has_switch(dev):
         v = _safe(lambda: dev.is_on)
         state = None if v is None else (1 if v else 0)
     # Binary sensors keep their live status in a dedicated module, not in device_on.
@@ -459,7 +477,10 @@ def _candidates(hints: dict[str, Any], open_ports: set[int]) -> list[_Candidate]
 
 
 async def _try_candidates(ip: str, creds: Credentials | None, cands: list[_Candidate]) -> tuple[Device | None, list[str]]:
+    """The first combination that connects. When none does and the device refused the login
+    on the way, that is the reason worth reporting: AuthenticationError."""
     attempts: list[str] = []
+    refused: AuthenticationError | None = None
     for c in cands:
         try:
             params = DeviceConnectionParameters(
@@ -477,11 +498,15 @@ async def _try_candidates(ip: str, creds: Credentials | None, cands: list[_Candi
             attempts.append(f"{c.label}: ok")
             return dev, attempts
         except Exception as e:  # noqa: BLE001 - try the next combination
+            if isinstance(e, AuthenticationError):
+                refused = e
             attempts.append(f"{c.label}: {type(e).__name__}: {str(e)[:100]}")
             try:
                 await proto.close()
             except Exception:  # noqa: BLE001
                 pass
+    if refused is not None:
+        raise refused
     return None, attempts
 
 
@@ -535,6 +560,15 @@ async def _connect(ip: str, creds: Credentials | None, known: DeviceConnectionPa
     return dev
 
 
+def _require_children(dev: Device) -> None:
+    """python-kasa accepts a read without the list of child devices, keeps their old values and after ten such reads
+    does not ask for the list any more. That is a failed read: the connection is dropped and starts fresh."""
+    read = _safe(lambda: dev.internal_state) or {}
+    for k in ("getChildDeviceList", "get_child_device_list"):
+        if isinstance(read, dict) and isinstance(read.get(k), SmartErrorCode) and _safe(lambda: dev.children):
+            raise KasaException(f"the hub did not list its devices ({read[k].name})")
+
+
 async def _close_quietly(proto: Any) -> None:
     try:
         await proto.close()
@@ -559,7 +593,9 @@ class _Entry:
     device: Device | None = None
     key: str | None = None
     params: DeviceConnectionParameters | None = None
+    device_id: str | None = None
     updated_at: float = 0.0
+    dead_until: float = 0.0
 
 
 def _creds_key(username: str, password: str) -> str:
@@ -572,6 +608,7 @@ class KasaService:
     def __init__(self, simulate_writes: bool = False):
         self.simulate_writes = simulate_writes
         self._entries: dict[str, _Entry] = {}
+        self._closing: set[asyncio.Task] = set()
 
     def _entry(self, ip: str) -> _Entry:
         e = self._entries.get(ip)
@@ -583,49 +620,90 @@ class KasaService:
         dev, entry.device, entry.key = entry.device, None, None
         await _disconnect_quietly(dev)
 
+    async def _open(self, ip: str, username: str, password: str, entry: _Entry, key: str) -> None:
+        await self._drop(entry)
+        creds = Credentials(username, password) if username and password else None
+        # The protocol parameters do not depend on the credentials — keep using them.
+        dev = await _connect(ip, creds, entry.params)
+        entry.device, entry.key = dev, key
+        entry.params = dev.config.connection_type
+        entry.device_id = _safe(lambda: dev.device_id)
+        entry.updated_at = time.monotonic()
+
     @asynccontextmanager
-    async def _session(self, ip: str, username: str, password: str, max_age: float) -> AsyncIterator[Device]:
-        """Locked, connected device whose state is at most `max_age` seconds old."""
+    async def _session(self, ip: str, username: str, password: str, max_age: float,
+                       budget: float) -> AsyncIterator[Device]:
+        """Locked, connected device whose state is at most `max_age` seconds old.
+
+        `budget` starts when it is this caller's turn: the members of a big group behind one hub
+        queue for its lock and must not time out before they were even sent.
+        """
         entry = self._entry(ip)
-        async with entry.lock:
-            key = _creds_key(username, password)
-            try:
-                if entry.device is None or entry.key != key:
+        async with asyncio.timeout(QUEUE_BUDGET):
+            await entry.lock.acquire()
+        try:
+            async with asyncio.timeout(budget):
+                key = _creds_key(username, password)
+                if entry.device is None and time.monotonic() < entry.dead_until:
+                    raise DeviceUnreachable(f"{ip} did not answer a moment ago")
+                try:
+                    if entry.device is None or entry.key != key:
+                        await self._open(ip, username, password, entry, key)
+                    elif time.monotonic() - entry.updated_at > max_age:
+                        try:
+                            await asyncio.wait_for(entry.device.update(), CONNECT_TIMEOUT * 3)
+                        except AuthenticationError:
+                            raise
+                        except (TimeoutError, KasaException) as e:
+                            if not await _probe_ports(ip):  # switched off since the last read
+                                raise DeviceUnreachable(f"{ip} does not answer any more") from e
+                            raise
+                        entry.updated_at = time.monotonic()
+                        if _safe(lambda: entry.device.device_id) != entry.device_id:
+                            # Another device answers under this address now (new DHCP leases).
+                            await self._open(ip, username, password, entry, key)
+                    _require_children(entry.device)
+                    entry.dead_until = 0.0
+                    yield entry.device
+                except DeviceCommandError:
+                    raise  # a refused/unsupported command does not mean the connection is broken
+                except BaseException as e:
+                    # Any failure leaves the connection in an unknown state: start fresh next time.
+                    if isinstance(e, (DeviceUnreachable, TimeoutError, asyncio.CancelledError)):
+                        entry.dead_until = max(entry.dead_until, time.monotonic() + DEAD_SECS)
                     await self._drop(entry)
-                    creds = Credentials(username, password) if username and password else None
-                    # The protocol parameters do not depend on the credentials — keep using them.
-                    dev = await _connect(ip, creds, entry.params)
-                    entry.device, entry.key = dev, key
-                    entry.params = dev.config.connection_type
-                    entry.updated_at = time.monotonic()
-                elif time.monotonic() - entry.updated_at > max_age:
-                    await asyncio.wait_for(entry.device.update(), CONNECT_TIMEOUT * 3)
-                    entry.updated_at = time.monotonic()
-                yield entry.device
-            except DeviceCommandError:
-                raise  # a refused/unsupported command does not mean the connection is broken
-            except BaseException:
-                # Any failure leaves the connection in an unknown state: start fresh next time.
-                await self._drop(entry)
-                raise
+                    raise
+        finally:
+            entry.lock.release()
 
     async def forget(self, ip: str) -> None:
-        """Drop a cached connection (hub edited or deleted)."""
+        """Drop a cached connection (hub edited or deleted). Does not wait for a running poll."""
         entry = self._entries.pop(ip, None)
-        if entry is not None:
+        if entry is None:
+            return
+
+        async def close() -> None:
             async with entry.lock:
                 await self._drop(entry)
+
+        if entry.lock.locked():
+            task = asyncio.get_running_loop().create_task(close(), name=f"kasa-close-{ip}")
+            self._closing.add(task)
+            task.add_done_callback(self._closing.discard)
+        else:
+            await close()
 
     async def close(self) -> None:
         for ip in list(self._entries):
             await self.forget(ip)
+        for task in list(self._closing):
+            task.cancel()
 
     # ---- reads
 
     async def status(self, ip: str, username: str, password: str) -> list[dict[str, Any]]:
-        async with asyncio.timeout(STATUS_BUDGET):
-            async with self._session(ip, username, password, max_age=0) as dev:
-                return flatten(dev)
+        async with self._session(ip, username, password, max_age=0, budget=STATUS_BUDGET) as dev:
+            return flatten(dev)
 
     async def discover(self, ip: str, username: str, password: str) -> list[dict[str, Any]]:
         return await self.status(ip, username, password)
@@ -634,16 +712,15 @@ class KasaService:
 
     async def _command(self, ip: str, username: str, password: str, device_id: str,
                        fn: Callable[[Device, Device], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
-        async with asyncio.timeout(COMMAND_BUDGET):
-            # Commands read is_on (toggle/auto-on), so the state must be fresh-ish.
-            async with self._session(ip, username, password, max_age=5) as root:
+        # Commands read is_on (toggle/auto-on), so the state must be fresh-ish.
+        async with self._session(ip, username, password, max_age=5, budget=COMMAND_BUDGET) as root:
+            target = _find_node(root, device_id)
+            if target is None:
+                await asyncio.wait_for(root.update(), CONNECT_TIMEOUT * 3)
                 target = _find_node(root, device_id)
-                if target is None:
-                    await asyncio.wait_for(root.update(), CONNECT_TIMEOUT * 3)
-                    target = _find_node(root, device_id)
-                if target is None:
-                    raise DeviceCommandError(f"device_id {device_id} not found at {ip}", "not_found")
-                return await fn(root, target)
+            if target is None:
+                raise DeviceCommandError(f"device_id {device_id} not found at {ip}", "not_found")
+            return await fn(root, target)
 
     async def set_state(self, ip: str, username: str, password: str, device_id: str, on: bool,
                         *, verify: bool = False, allow_momentary: bool = False) -> dict[str, Any]:
@@ -652,10 +729,14 @@ class KasaService:
             return {"ok": True, "requested": int(on), "actual": int(on), "verified": True if verify else None,
                     "verify_attempts": 0, "is_momentary": False, "simulated": True}
 
+        sent = False
+
         async def run(root: Device, target: Device) -> dict[str, Any]:
+            nonlocal sent
             momentary = _is_momentary(target)
             if momentary and not allow_momentary:
                 raise DeviceCommandError("Device is momentary (button-like) and has no toggle state.")
+            sent = True
             await target.set_state(on)
             verified: bool | None = None
             actual: int | None = None
@@ -670,6 +751,7 @@ class KasaService:
                     await asyncio.sleep(0.8 if attempts == 1 else 1.1)
                     try:
                         await asyncio.wait_for(root.update(update_children=not is_hub), CONNECT_TIMEOUT * 2)
+                        _require_children(root)
                         node = _find_node(root, device_id)
                         actual = (1 if _safe(lambda n=node: n.is_on) else 0) if node is not None else None
                     except Exception:  # noqa: BLE001
@@ -677,11 +759,16 @@ class KasaService:
                     if actual == want:
                         break
                 verified = actual == want
-            self._entry(ip).updated_at = time.monotonic()
+            # Only a read-back makes the cached state current; otherwise the next command reads it first.
+            self._entry(ip).updated_at = time.monotonic() if verified else 0.0
             return {"ok": True, "requested": 1 if on else 0, "actual": actual, "verified": verified,
                     "verify_attempts": attempts, "is_momentary": momentary}
 
-        return await self._command(ip, username, password, device_id, run)
+        try:
+            return await self._command(ip, username, password, device_id, run)
+        except Exception as e:
+            e.sent = sent  # type: ignore[attr-defined] - see poller.may_have_switched
+            raise
 
     async def set_light(self, ip: str, username: str, password: str, device_id: str, *,
                         brightness: int | None = None, hsv: list[int] | None = None,
@@ -692,45 +779,53 @@ class KasaService:
             _log.info("[simulated] %s %s light %s", ip, device_id, applied)
             return {"ok": True, "applied": applied, "simulated": True}
 
+        applied: dict[str, Any] = {}
+
         async def run(_root: Device, target: Device) -> dict[str, Any]:
             mods = _mods(target)
-            applied: dict[str, Any] = {}
-            # Most bulbs ignore colour/brightness while off.
-            if hasattr(target, "is_on") and not _safe(lambda: target.is_on):
+            light = mods.get("Light")
+
+            def module(name: str, fallback: Any = None) -> Any:
+                mod = mods.get(name) or fallback
+                if mod is None:
+                    raise DeviceCommandError(f"no {name} module", "unsupported")
+                return mod
+
+            # Look everything up first: a plug must not be switched on for a brightness it does not have.
+            m_bri = module("Brightness", light) if brightness is not None else None
+            m_col = module("Color", light) if hsv is not None else None
+            m_tmp = module("ColorTemperature", light) if color_temp is not None else None
+            m_eff = module("LightEffect") if effect is not None else None
+            stop_effect = effect is not None and effect.strip().lower() in ("", "off")
+
+            # Most bulbs ignore colour/brightness while off. Ending an effect must not switch one on.
+            only_stop = stop_effect and m_bri is None and m_col is None and m_tmp is None
+            if not only_stop and hasattr(target, "is_on") and not _safe(lambda: target.is_on):
                 try:
                     await target.set_state(True)
                     applied["auto_on"] = True
                 except Exception:  # noqa: BLE001
                     pass
-            light = mods.get("Light")
-            if brightness is not None:
-                mod = mods.get("Brightness") or light
-                if mod is None:
-                    raise DeviceCommandError("no Brightness module")
-                await mod.set_brightness(int(brightness))
+            if m_bri is not None:
+                await m_bri.set_brightness(int(brightness))
                 applied["brightness"] = int(brightness)
-            if hsv is not None:
-                mod = mods.get("Color") or light
-                if mod is None:
-                    raise DeviceCommandError("no Color module")
+            if m_col is not None:
                 h, s, v = (int(x) for x in hsv)
-                await mod.set_hsv(h, s, v)
+                await m_col.set_hsv(h, s, v)
                 applied["hsv"] = [h, s, v]
-            if color_temp is not None:
-                mod = mods.get("ColorTemperature") or light
-                if mod is None:
-                    raise DeviceCommandError("no ColorTemperature module")
-                await mod.set_color_temp(int(color_temp))
+            if m_tmp is not None:
+                await m_tmp.set_color_temp(int(color_temp))
                 applied["color_temp"] = int(color_temp)
-            if effect is not None:
-                mod = mods.get("LightEffect")
-                if mod is None:
-                    raise DeviceCommandError("no LightEffect module")
-                await mod.set_effect(effect)
-                applied["effect"] = effect
+            if m_eff is not None:
+                await m_eff.set_effect("Off" if stop_effect else effect)
+                applied["effect"] = "Off" if stop_effect else effect
             return {"ok": True, "applied": applied}
 
-        return await self._command(ip, username, password, device_id, run)
+        try:
+            return await self._command(ip, username, password, device_id, run)
+        except Exception as e:
+            e.auto_on = bool(applied.get("auto_on"))  # type: ignore[attr-defined] - the lamp is lit all the same
+            raise
 
     async def set_fan(self, ip: str, username: str, password: str, device_id: str, speed: int) -> dict[str, Any]:
         if self.simulate_writes:
@@ -740,7 +835,7 @@ class KasaService:
         async def run(_root: Device, target: Device) -> dict[str, Any]:
             fan = _mods(target).get("Fan")
             if fan is None:
-                raise DeviceCommandError("no Fan module")
+                raise DeviceCommandError("no Fan module", "unsupported")
             await fan.set_fan_speed_level(int(speed))
             return {"ok": True, "speed": int(speed)}
 
@@ -755,7 +850,7 @@ class KasaService:
         async def run(_root: Device, target: Device) -> dict[str, Any]:
             cd = _countdown_module(_mods(target))
             if cd is None:
-                raise DeviceCommandError("device has no native Countdown module")
+                raise DeviceCommandError("device has no native Countdown module", "unsupported")
             if action == "on":
                 await cd.set_delay_on(delay_seconds=int(seconds))
             else:
@@ -787,44 +882,53 @@ class KasaService:
         found: list[dict[str, Any]] = []
         recovered: list[dict[str, Any]] = []
         still_unsupported: list[dict[str, Any]] = []
-        try:
-            for ip, dev in found_devices.items():
-                if ip in excluded:
-                    continue
-                try:
-                    await asyncio.wait_for(dev.update(), CONNECT_TIMEOUT * 3)
-                    for entry in flatten(dev):
-                        found.append({**entry, "ip": ip})
-                except Exception as e:  # noqa: BLE001
-                    found.append({"ip": ip, "device_id": _safe(lambda d=dev: d.device_id),
-                                  "tapo_alias": _safe(lambda d=dev: d.alias), "kind": "unknown", "error": str(e)[:300]})
+        slots = asyncio.Semaphore(SCAN_PARALLEL)
 
-            for u in unsupported:
-                ip = u.get("ip")
-                if not ip or ip in excluded:
-                    continue
-                try:
+        async def read(ip: str, dev: Device) -> None:
+            try:
+                async with slots:
+                    await asyncio.wait_for(dev.update(), CONNECT_TIMEOUT * 3)
+                found.extend({**entry, "ip": ip} for entry in flatten(dev))
+            except (Exception, asyncio.CancelledError) as e:  # noqa: BLE001 - also when the scan's time is up
+                found.append({"ip": ip, "device_id": _safe(lambda: dev.device_id), "tapo_alias": _safe(lambda: dev.alias),
+                              "kind": "unknown", "error": (str(e) or type(e).__name__)[:300],
+                              "auth_failed": isinstance(e, AuthenticationError)})
+
+        async def recover(u: dict[str, Any]) -> None:
+            ip = u["ip"]
+            dev = None
+            try:
+                async with slots:
                     ports = await _probe_ports(ip)
                     dev, attempts = await _try_candidates(ip, creds, _candidates(u.get("hints") or {}, ports))
-                    if dev is None:
-                        still_unsupported.append({**u, "fallback_error": f"All {len(attempts)} protocol attempts failed",
-                                                  "attempts": attempts[-5:]})
-                        continue
-                    try:
-                        for entry in flatten(dev):
-                            found.append({**entry, "ip": ip, "recovered_via": "direct_connect"})
-                            recovered.append({"ip": ip, "device_id": entry.get("device_id")})
-                    finally:
-                        await _disconnect_quietly(dev)
-                except Exception as e:  # noqa: BLE001
-                    still_unsupported.append({**u, "fallback_error": str(e)[:300]})
+                if dev is None:
+                    still_unsupported.append({**u, "fallback_error": f"All {len(attempts)} protocol attempts failed",
+                                              "attempts": attempts[-5:]})
+                    return
+                for entry in flatten(dev):
+                    found.append({**entry, "ip": ip, "recovered_via": "direct_connect"})
+                    recovered.append({"ip": ip, "device_id": entry.get("device_id")})
+            except (Exception, asyncio.CancelledError) as e:  # noqa: BLE001
+                still_unsupported.append({**u, "fallback_error": (str(e) or type(e).__name__)[:300],
+                                          "auth_failed": isinstance(e, AuthenticationError)})
+            finally:
+                await _disconnect_quietly(dev)
+
+        jobs = [asyncio.ensure_future(read(ip, dev)) for ip, dev in found_devices.items() if ip not in excluded]
+        jobs += [asyncio.ensure_future(recover(u)) for u in unsupported if u.get("ip") and u["ip"] not in excluded]
+        try:
+            if jobs:
+                _, late = await asyncio.wait(jobs, timeout=SCAN_BUDGET)
+                for job in late:  # each reports itself as "not finished" above
+                    job.cancel()
+                await asyncio.gather(*late, return_exceptions=True)
         finally:
             for dev in found_devices.values():
                 await _disconnect_quietly(dev)
 
-        return {"ok": True, "found": found, "recovered": recovered,
-                "unsupported": still_unsupported, "excluded_count": len(excluded)}
+        return {"ok": True, "found": found, "recovered": recovered, "unsupported": still_unsupported,
+                "known_count": sum(1 for ip in found_devices if ip in excluded), "excluded_count": len(excluded)}
 
 
-#: Process-wide service instance (configured in the app lifespan).
-service: KasaService = KasaService()
+#: Process-wide service instance. Whoever imports it in a dry run cannot switch anything, also without the web app.
+service: KasaService = KasaService(simulate_writes=config.simulate_devices)

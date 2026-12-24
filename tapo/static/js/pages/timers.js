@@ -13,16 +13,26 @@ document.addEventListener('alpine:init', () => {
   };
   const isTimedAction = a => a === 'on_for' || a === 'off_for';
 
-  /** Timestamp in the browser's default format for the UI language (as the Svelte page showed it). */
-  function formatTs(v) {
-    if (!v) return '';
-    const d = new Date(v);
-    return isNaN(d.getTime()) ? String(v) : d.toLocaleString(APP.lang === 'cs' ? 'cs-CZ' : 'en-US');
-  }
+  const formatTs = v => (v ? fmtDateTime(v) : '');
   /** datetime-local value `plusMin` minutes from now (seconds dropped). */
   const nowLocalISO = (plusMin = 5) => toLocalInput(new Date(Date.now() + plusMin * 60_000));
   /** datetime-local value of a stored datetime; '' when there is none. */
   const localOrEmpty = v => (v ? toLocalInput(v) : '');
+
+  /** Only the weekday of a datetime-local value: "weekly" means this day until the user picks others. */
+  const onlyDayOf = local => {
+    const d = new Date(local);
+    const day = isNaN(d.getTime()) ? 0 : (d.getDay() + 6) % 7;
+    return [0, 1, 2, 3, 4, 5, 6].map(i => i === day);
+  };
+  /** The next time in the future with the same time of day. */
+  function nextSameTime(v) {
+    const from = new Date(v);
+    const d = new Date();
+    d.setHours(from.getHours(), from.getMinutes(), 0, 0);
+    if (d <= new Date()) d.setDate(d.getDate() + 1);
+    return toLocalInput(d);
+  }
 
   /** device_ids column (JSON text, or already an array) → list of ids. */
   function parseIds(v) {
@@ -59,20 +69,23 @@ document.addEventListener('alpine:init', () => {
     };
   }
 
-  function fromTimer(tm, keepId) {
+  function fromTimer(tm, keepId, devices) {
     let ids = parseIds(tm.device_ids);
     if (ids.length === 0 && tm.device_id) ids = [Number(tm.device_id)];
+    ids = ids.filter(id => devices.some(d => d.id === id));  // deleted meanwhile
+    const everyDay = (Number(tm.days_mask ?? 127) & 127) === 127;
     return {
       id: keepId ? tm.id : 0,
       title: tm.title || '',
       device_ids: ids,
+      chosen: [...ids],  // stay on offer when hidden, also after they are unticked
       action: tm.action,
       duration_minutes: tm.duration_minutes ?? 30,
       run_at: localOrEmpty(tm.run_at) || nowLocalISO(),
       repeat_kind: tm.repeat_kind || 'once',
       repeat_interval: tm.repeat_interval || 1,
       repeat_until: localOrEmpty(tm.repeat_until),
-      days: daysMaskToList(tm.days_mask ?? 127),
+      days: tm.repeat_kind === 'weekly' && everyDay && !tm.is_random ? onlyDayOf(tm.run_at) : daysMaskToList(tm.days_mask ?? 127),
       is_random: !!tm.is_random,
       random_window_start: (tm.random_window_start || '18:00').slice(0, 5),
       random_window_end: (tm.random_window_end || '23:00').slice(0, 5),
@@ -103,6 +116,10 @@ document.addEventListener('alpine:init', () => {
     init() {
       // Back / forward between views and pages: load the data for the URL now shown.
       window.addEventListener('popstate', () => this.refresh());
+      // Timers run while the page is open; an old list would offer rows that are already done.
+      const refresh = () => { if (!document.hidden && !this.formOpen && !this.runsTimer) this.refresh(); };
+      setInterval(refresh, 30000);
+      onReturn(refresh);
     },
 
     async refresh() {
@@ -127,41 +144,69 @@ document.addEventListener('alpine:init', () => {
     },
     get dayLabels() { return DAYS.map(k => t(k)); },
 
-    dname(tm) {
+    names(tm) {
       const ids = parseIds(tm.device_ids);
-      if (ids.length > 1) {
-        const names = ids.map(id => {
-          const d = (this.data.devices || []).find(x => x.id === id);
-          return d ? (d.custom_name || d.tapo_alias || d.device_id) : `#${id}`;
-        });
-        return `${names[0]} +${names.length - 1}`;
-      }
-      return tm.custom_name || tm.tapo_alias || tm.device_uid || `#${tm.device_id}`;
+      if (ids.length < 2) return [tm.custom_name || tm.tapo_alias || tm.device_uid || `#${tm.device_id}`];
+      return ids.map(id => {
+        const d = (this.data.devices || []).find(x => x.id === id);
+        return d ? nameOf(d) : `#${id}`;
+      });
+    },
+    dname(tm) {
+      const names = this.names(tm);
+      return names.length > 3 ? `${names.slice(0, 2).join(', ')} +${names.length - 2}` : names.join(', ');
     },
     runDevice(r) { return r.custom_name || r.tapo_alias || r.device_uid || `#${r.device_id}`; },
+    /** Rows nobody typed a note for: say where they come from. */
+    noteText(tm) {
+      if (tm.note) return tm.note;
+      if (tm.rule_id) return t('timers.from_rule', { id: tm.rule_id });
+      return tm.origin ? t('timers.from_card') : '';
+    },
+    /** Why a timer failed or was cancelled. The reasons the app writes itself are translated. */
+    reasonText(tm) {
+      const key = {
+        'superseded by a newer command': 'reason_newer_command',
+        'superseded by the next run of the same timer': 'reason_next_run',
+        'replaced by a newer countdown': 'reason_newer_countdown',
+        'replaced by the same rule': 'reason_same_rule',
+        'the rule was switched off': 'reason_rule_off',
+        'cancelled on the card': 'reason_card',
+        'outside the time window': 'reason_window',
+        'the device no longer exists': 'reason_no_device',
+        'no duration is set': 'reason_no_duration',
+      }[tm.error_message];
+      return key ? t(`timers.${key}`) : `${t('timers.error_prefix')} ${(tm.error_message || '').slice(0, 80)}`;
+    },
+    executedText(tm) {
+      const key = { done: 'timers.executed_short', cancelled: 'timers.cancelled_short', failed: 'timers.failed_short' }[tm.status];
+      return key ? `${t(key)} ${formatTs(tm.executed_at)}` : '';
+    },
 
     repeatText(tm) {
       const kind = tm.repeat_kind || 'once';
-      if (kind === 'once') return '—';
-      let text = REPEAT_KEYS[kind] ? t(REPEAT_KEYS[kind]) : kind;
-      if (tm.repeat_interval > 1) text += ` × ${tm.repeat_interval}`;
+      const n = tm.repeat_interval || 1;
       const mask = Number(tm.days_mask ?? 127);
       // 0 and 127 both mean "every day" (see tasks.is_allowed_day).
-      if ((kind === 'daily' || kind === 'weekly') && mask !== 127 && mask !== 0) {
-        const days = this.dayLabels.filter((_, i) => mask & (1 << i));
-        text += ` (${days.join(', ')})`;
-      }
-      return text;
+      const days = mask !== 127 && mask !== 0 ? ` (${this.dayLabels.filter((_, i) => mask & (1 << i)).join(', ')})` : '';
+      if (tm.is_random) return `${(tm.random_window_start || '').slice(0, 5)}–${(tm.random_window_end || '').slice(0, 5)}${days}`;
+      if (kind === 'once') return '—';
+      if (kind === 'minutely' || kind === 'hourly') return t(`timers.every_${kind}`, { n });
+      let text = REPEAT_KEYS[kind] ? t(REPEAT_KEYS[kind]) : kind;
+      if (n > 1) text += ` × ${n}`;
+      return kind === 'daily' || kind === 'weekly' ? text + days : text;
     },
 
     get groupedDevices() {
       const m = new Map();
-      for (const d of this.data.devices || []) {
+      for (const d of offered(this.data.devices, ...(this.f.chosen || []))) {
         const room = d.room || t('common.unassigned');
         if (!m.has(room)) m.set(room, []);
         m.get(room).push(d);
       }
-      return Array.from(m.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+      const groups = Array.from(m.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+      // Nobody uses rooms: a single heading "unassigned" says nothing.
+      return groups.length === 1 && groups[0][0] === t('common.unassigned') ? [['', groups[0][1]]] : groups;
     },
 
     get pageItems() {
@@ -203,13 +248,13 @@ document.addEventListener('alpine:init', () => {
     },
     openEdit(tm) {
       this.formMode = 'edit';
-      this.f = fromTimer(tm, true);
+      this.f = fromTimer(tm, true, this.data.devices);
       this.formOpen = true;
     },
     openDuplicate(tm) {
       this.formMode = 'duplicate';
-      const f = fromTimer(tm, false);
-      f.run_at = nowLocalISO(5);
+      const f = fromTimer(tm, false, this.data.devices);
+      f.run_at = f.repeat_kind === 'once' ? nowLocalISO(5) : nextSameTime(tm.run_at);
       this.f = f;
       this.formOpen = true;
     },
@@ -218,10 +263,25 @@ document.addEventListener('alpine:init', () => {
       this.f.device_ids = ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id];
     },
     toggleDay(i) { this.f.days[i] = !this.f.days[i]; },
+    onRepeatChange() {
+      const oneDay = JSON.stringify(this.f.days) === JSON.stringify(onlyDayOf(this.f.run_at));
+      if (this.f.repeat_kind === 'weekly' && this.f.days.every(Boolean)) this.f.days = onlyDayOf(this.f.run_at);
+      // Back from "weekly", which has picked the day of the date by itself.
+      if (this.f.repeat_kind === 'daily' && (oneDay || !this.f.days.some(Boolean))) this.f.days = this.f.days.map(() => true);
+    },
+    onRunAtChange(before) {
+      // Weekly on "the day of the date": the day follows when the date changes.
+      const day = JSON.stringify(onlyDayOf(before));
+      if (this.f.repeat_kind === 'weekly' && JSON.stringify(this.f.days) === day) this.f.days = onlyDayOf(this.f.run_at);
+    },
 
     async submit() {
       const f = this.f;
       if (f.device_ids.length === 0) { toast.error(t('timers.pick_one_device')); return; }
+      const byDay = f.is_random || f.repeat_kind === 'daily' || f.repeat_kind === 'weekly';
+      if (byDay && !f.days.some(Boolean)) { toast.error(t('errors.rule_no_day')); return; }
+      if (!f.is_random && f.repeat_kind === 'weekly' && Number(f.repeat_interval) > 1 && f.days.every(Boolean)) { toast.error(t('timers.weekly_all_days')); return; }
+      if (!f.is_random && isTimedAction(f.action) && !(Number(f.duration_minutes) >= 1)) { toast.error(t('errors.timer_duration')); return; }
       if (this.busy) return;
       this.busy = true;
       try {
@@ -229,15 +289,18 @@ document.addEventListener('alpine:init', () => {
         const body = {
           title: String(f.title || '').trim() || null,
           device_ids: f.device_ids,
-          action: f.action,
-          repeat_kind: f.repeat_kind,
-          repeat_interval: Number(f.repeat_interval) || 1,
-          repeat_until: f.repeat_until || null,
-          days_mask: listToDaysMask(f.days) || 127,
+          // Vacation mode switches lamps on for a while, every allowed day.
+          action: f.is_random ? 'on' : f.action,
+          repeat_kind: f.is_random ? 'daily' : f.repeat_kind,
+          repeat_interval: f.is_random ? 1 : Number(f.repeat_interval) || 1,
+          repeat_until: f.repeat_until && (f.is_random || f.repeat_kind !== 'once') ? new Date(f.repeat_until).toISOString() : null,
+          days_mask: byDay ? listToDaysMask(f.days) : 127,
           is_random: f.is_random ? 1 : 0,
           note: String(f.note || '').trim() || null,
         };
-        if (isTimedAction(f.action)) body.duration_minutes = Number(f.duration_minutes);
+        // "Weekly" on all seven days is every day; the server takes a full mask as "the day of the date".
+        if (body.repeat_kind === 'weekly' && body.repeat_interval === 1 && body.days_mask === 127) body.repeat_kind = 'daily';
+        if (isTimedAction(body.action)) body.duration_minutes = Number(f.duration_minutes);
         if (f.is_random) {
           body.random_window_start = f.random_window_start;
           body.random_window_end = f.random_window_end;
@@ -255,7 +318,6 @@ document.addEventListener('alpine:init', () => {
           );
           body.vacation_pick_one = f.vacation_pick_one ? 1 : 0;
           body.vacation_dim_chance = Math.min(100, Math.max(0, Number(f.vacation_dim_chance) || 0));
-          if (body.repeat_kind === 'once') body.repeat_kind = 'daily';
         } else {
           // An empty/cleared datetime-local gives an invalid date: report it instead of sending.
           const at = new Date(f.run_at);
@@ -263,24 +325,40 @@ document.addEventListener('alpine:init', () => {
           body.run_at = at.toISOString();
         }
         const r = isEdit ? await api.patch(`/api/timers/${f.id}`, body) : await api.post('/api/timers', body);
-        if (!r.ok) { toast.error(r.error); return; }
+        if (!r.ok) {
+          toast.error(r.error);
+          if (r.status === 409) { this.formOpen = false; await this.refresh(); }  // it has run meanwhile
+          return;
+        }
         this.formOpen = false;
         this.f = blank();
         await this.refresh();
+        toast.success(t('timers.next_run', { ts: formatTs(r.data.run_at) }));
       } finally {
         this.busy = false;
       }
     },
 
+    /** A repeating timer as such. A row that is being retried is only one run of it: the next one is another row. */
+    isWhole(tm) { return tm.status === 'pending' && !tm.next_created && (tm.repeat_kind !== 'once' || !!tm.is_random); },
+    async skipTimer(tm) {
+      if (!confirm(t('timers.skip_confirm', { ts: formatTs(tm.run_at) }))) return;
+      const r = await api.post(`/api/timers/${tm.id}/skip`);
+      if (!r.ok) toast.error(r.error);
+      else toast.success(t('timers.next_run', { ts: formatTs(r.data.run_at) }));
+      await this.refresh();
+    },
     async cancelTimer(tm) {
-      if (!confirm(t('timers.cancel_confirm'))) return;
-      const r = await api.patch(`/api/timers/${tm.id}`, { status: 'cancelled' });
-      if (!r.ok) { toast.error(r.error); return; }
+      const whole = this.isWhole(tm);
+      if (!confirm(t(whole ? 'timers.cancel_repeat_confirm' : 'timers.cancel_confirm'))) return;
+      const r = await api.patch(`/api/timers/${tm.id}`, { status: 'cancelled', whole });
+      if (!r.ok) toast.error(r.error);
       await this.refresh();
     },
     async delTimer(tm) {
-      if (!confirm(t('timers.delete_confirm'))) return;
-      const r = await api.del(`/api/timers/${tm.id}`);
+      const whole = this.isWhole(tm);
+      if (!confirm(t(whole ? 'timers.delete_confirm' : 'timers.delete_run_confirm'))) return;
+      const r = await api.del(`/api/timers/${tm.id}${whole ? '?whole=1' : ''}`);
       if (!r.ok) { toast.error(r.error); return; }
       await this.refresh();
     },

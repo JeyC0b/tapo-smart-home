@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter
+from kasa.exceptions import AuthenticationError
 from starlette.requests import Request
 from starlette.responses import Response
 
-from ... import auth
+from ... import auth, db, poller
 from ...config import config
-from ...errors import bad_request, fail
+from ...errors import fail, invalid
+from ...kasa_service import service as kasa
 from ...logger import invalidate_log_level_cache, log
-from ...settings import get_all_settings, set_setting
-from ...util import to_number
+from ...settings import LANGUAGES, LOG_LEVELS, get_all_settings, get_default_credentials, set_setting
+from ...util import clamp, to_number
 from ..common import AppJSON, is_admin, ok, password_set, read_obj
 
 router = APIRouter()
@@ -87,8 +91,9 @@ async def auth_post(request: Request):
     if lock > 0:
         await log("warn", "auth", f"login throttled ({ip})")
         fail(429, "auth_throttled", f"Too many attempts. Try again in {lock} s.", seconds=lock)
+    # Counted before the slow check: requests sent at the same moment must not all slip through.
+    auth.record_login_failure(ip)
     if not await auth.verify_admin_password(password):
-        auth.record_login_failure(ip)
         await log("warn", "auth", "failed login attempt", {"ip": ip})
         fail(401, "auth_bad_password", "Incorrect password.")
     auth.clear_login_failures(ip)
@@ -105,37 +110,27 @@ async def logout(request: Request):
 
 # ---------------------------------------------------------------- settings
 
-SETTINGS_KEYS = {
-    "poll_interval_seconds", "rules_enabled", "offline_after_failures", "verify_actions",
-    "default_username", "default_password", "log_level", "default_language",
-    "task_retry_minutes", "task_revert_retry_minutes", "readings_retention_days", "history_retention_days",
-}
-NUMERIC = {
+NUMERIC = {  # key: (minimum, maximum)
     "poll_interval_seconds": (30, 86_400),
     "offline_after_failures": (1, 100),
     "task_retry_minutes": (0, 10_080),
     "task_revert_retry_minutes": (0, 10_080),
     "readings_retention_days": (0, 3650),
     "history_retention_days": (0, 3650),
+    "log_retention_days": (0, 3650),
+    "task_runs_retention_days": (0, 3650),
 }
+FLAGS = ("rules_enabled", "verify_actions")
+CHOICES = {"log_level": LOG_LEVELS, "default_language": LANGUAGES}
+TEXTS = {"default_username": 128, "default_password": 255}
 
 
 def public_settings(s: dict, admin: bool) -> dict:
-    return {
-        "poll_interval_seconds": s["poll_interval_seconds"],
-        "rules_enabled": s["rules_enabled"],
-        "offline_after_failures": s["offline_after_failures"],
-        "verify_actions": s["verify_actions"],
-        # The password is never exposed; the Tapo account e-mail only to the admin.
-        "default_username": s["default_username"] if admin else "",
-        "has_default_password": bool(s["default_password"]),
-        "log_level": s["log_level"],
-        "default_language": s["default_language"],
-        "task_retry_minutes": s["task_retry_minutes"],
-        "task_revert_retry_minutes": s["task_revert_retry_minutes"],
-        "readings_retention_days": s["readings_retention_days"],
-        "history_retention_days": s["history_retention_days"],
-    }
+    out = {k: s[k] for k in (*NUMERIC, *FLAGS, *CHOICES)}
+    # The password is never exposed; the Tapo account e-mail only to the admin.
+    out["default_username"] = s["default_username"] if admin else ""
+    out["has_default_password"] = bool(s["default_password"])
+    return out
 
 
 @router.get("/api/settings")
@@ -145,32 +140,59 @@ async def settings_get(request: Request):
 
 @router.patch("/api/settings")
 async def settings_patch(request: Request):
+    """Saves the given keys and returns all settings as stored (numbers are limited to their range)."""
     body = await read_obj(request)
     updates: dict[str, str] = {}
     for k, v in body.items():
-        if k not in SETTINGS_KEYS:
-            continue
-        if k == "default_password" and (v == "" or v is None):
-            continue  # never overwrite the stored password with an empty value
         if k in NUMERIC:
             n = to_number(v)
             if n is None:
-                bad_request(f"Invalid value for {k}.")
-            lo, hi = NUMERIC[k]
-            updates[k] = str(int(min(hi, max(lo, n)) + 0.5))
-        elif isinstance(v, bool):
+                invalid(k)
+            updates[k] = str(int(clamp(n, *NUMERIC[k]) + 0.5))
+        elif k in FLAGS:
             updates[k] = "1" if v else "0"
-        elif v is None:
-            updates[k] = ""
-        elif isinstance(v, float) and v.is_integer():
-            updates[k] = str(int(v))
-        else:
-            updates[k] = str(v)
-        if k == "log_level" and updates[k] not in ("debug", "info", "warn", "error"):
-            bad_request("Invalid value for log_level.")
-        if k == "default_language" and updates[k] not in ("en", "cs"):
-            bad_request("Invalid value for default_language.")
+        elif k in CHOICES:
+            if v not in CHOICES[k]:
+                invalid(k)
+            updates[k] = v
+        elif k == "default_username":
+            updates[k] = str(v or "").strip()[:TEXTS[k]]
+        elif k == "default_password" and v:  # never overwrite the stored password with an empty value
+            updates[k] = str(v)[:TEXTS[k]]
+    before = await get_default_credentials()
+    login = tuple(updates.get(k, old) for k, old in zip(TEXTS, before or ("", ""), strict=True))
+    hubs = await _taking_over(before, login) if updates.keys() & TEXTS.keys() else []
     for k, v in updates.items():
         await set_setting(k, v)
     invalidate_log_level_cache()
-    return ok()
+    for h in hubs:
+        await db.execute("UPDATE app_hubs SET username = %s, password = %s, last_polled_at = NULL WHERE id = %s", (*login, h["id"]))
+        poller.forget_hub(h["id"])
+    changed = len(hubs)
+    return AppJSON({**public_settings(await get_all_settings(), True), "hubs_updated": changed})
+
+
+async def _taking_over(before: tuple[str, str] | None, login: tuple[str, str]) -> list[dict]:
+    """Every hub keeps its own copy of the login. After the password of the Tapo account was changed, those that use the
+    same account follow. It is tried first: with a typing error, or while the devices still know the old password, they
+    would all go offline. (Another e-mail is another account, meant for new devices: existing connections keep theirs.)"""
+    if not before or not all(login) or before == login or before[0] != login[0]:
+        return []
+    hubs = await db.q("SELECT id, ip, enabled FROM app_hubs WHERE username = %s AND password = %s", before)
+
+    async def accepts(h: dict) -> bool | None:
+        if not h["enabled"]:
+            return None  # not asked: it follows the others
+        try:
+            async with asyncio.timeout(20):
+                await kasa.status(h["ip"], *login)
+            return True
+        except AuthenticationError:
+            return False
+        except Exception:  # noqa: BLE001 - it does not answer at the moment
+            return None
+
+    answers = await asyncio.gather(*(accepts(h) for h in hubs))
+    if False in answers and True not in answers:
+        fail(400, "hub_auth_failed", "The device refused the Tapo e-mail or password.")
+    return [h for h, a in zip(hubs, answers, strict=True) if a or (a is None and True in answers)]

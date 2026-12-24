@@ -21,12 +21,12 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from . import db
 from .logger import log_throttled
-from .util import name_of, parse_json, to_int, to_number
+from .util import name_of, number_from_text, parse_json, to_int, to_number
 
 RANGES: dict[str, int] = {
     "6h": 6 * 3600,
@@ -48,7 +48,7 @@ ER_NO_SUCH_TABLE = 1146
 DEVICE_METRICS: dict[str, tuple[str, str, int, float]] = {
     "temperature": ("temperature", "°C", 1, 1.0),
     "humidity": ("humidity", "%", 0, 1.0),
-    "energy_w": ("energy_w", "W", 0, 1.0),
+    "energy_w": ("energy_w", "W", 1, 1.0),
     "state": ("state", "%", 0, 100.0),
 }
 
@@ -88,9 +88,7 @@ async def record_widget_value(widget_id: int, value: Any, cfg: dict[str, Any]) -
     """Record an HTTP widget's freshly fetched value if it is a number."""
     if cfg.get("record_history") is False:
         return False
-    if isinstance(value, str):
-        value = value.strip().replace(",", ".") if value.count(",") == 1 and "." not in value else value.strip()
-    n = to_number(value)
+    n = number_from_text(value)
     if n is None:
         return False
     return await record(f"widget:{widget_id}", n)
@@ -112,24 +110,27 @@ class SeriesMeta:
     unit: str = ""
     decimals: int = 1
     metric: str | None = None
-    extra: dict[str, Any] = field(default_factory=dict)
+    recording: bool = True  # False: nothing new arrives (the source is disabled or does not record)
 
 
 async def _bucketed(sql_from: str, args: tuple, column: str, start: int, end: int, bucket: int,
                     time_col: str, scale: float = 1.0) -> list[list[float]]:
+    # Whole days are local days (00:00–24:00 here, not in UTC).
+    t_sql = (f"UNIX_TIMESTAMP(DATE({time_col}))" if bucket == 86400
+             else f"FLOOR(UNIX_TIMESTAMP({time_col}) / {int(bucket)}) * {int(bucket)}")
     rows = await db.q(
-        f"""SELECT FLOOR(UNIX_TIMESTAMP({time_col}) / %s) * %s AS t,
+        f"""SELECT {t_sql} AS t,
                    AVG({column}) AS v, MIN({column}) AS lo, MAX({column}) AS hi
               FROM {sql_from}
                AND {time_col} >= FROM_UNIXTIME(%s) AND {time_col} <= FROM_UNIXTIME(%s)
                AND {column} IS NOT NULL
              GROUP BY t ORDER BY t""",
-        (bucket, bucket, *args, start, end),
+        (*args, start, end),
     )
     half = bucket / 2
     return [
         [int((float(r["t"]) + half) * 1000),
-         round(float(r["v"]) * scale, 3), round(float(r["lo"]) * scale, 3), round(float(r["hi"]) * scale, 3)]
+         round(float(r["v"]) * scale, 6), round(float(r["lo"]) * scale, 6), round(float(r["hi"]) * scale, 6)]
         for r in rows if r.get("v") is not None
     ]
 
@@ -147,7 +148,7 @@ async def _latest(sql_from: str, args: tuple, column: str, start: int, end: int,
     )
     if not r or r.get("v") is None:
         return None
-    return [int(float(r["t"]) * 1000), round(float(r["v"]) * scale, 3)]
+    return [int(float(r["t"]) * 1000), round(float(r["v"]) * scale, 6)]
 
 
 class WidgetSource:
@@ -157,14 +158,15 @@ class WidgetSource:
         wid = to_int(spec.get("widget_id"))
         if not wid:
             return None
-        w = await db.q1("SELECT id, title, config FROM app_widgets WHERE id = %s AND kind = 'http'", (wid,))
+        w = await db.q1("SELECT id, title, config, enabled FROM app_widgets WHERE id = %s AND kind = 'http'", (wid,))
         if not w:
             return None
         cfg = parse_json(w.get("config"), {}) or {}
         decimals = to_int(cfg.get("decimals"), 1)
         return SeriesMeta(key=f"widget:{wid}", name=w.get("title") or f"#{wid}",
                           unit=str(cfg.get("suffix") or "").strip(),
-                          decimals=max(0, min(4, decimals if decimals is not None else 1)))
+                          decimals=max(0, min(6, decimals if decimals is not None else 1)),
+                          recording=bool(w.get("enabled")) and cfg.get("record_history") is not False)
 
     async def points(self, spec: dict[str, Any], meta: SeriesMeta, start: int, end: int,
                      bucket: int) -> list[list[float]]:
@@ -277,7 +279,7 @@ async def query(specs: list[dict[str, Any]], range_key: str | None, end_ms: Any 
             continue
         series.append({
             "key": meta.key, "name": meta.name, "metric": meta.metric, "label": spec.get("label"),
-            "unit": meta.unit, "decimals": meta.decimals, "color": spec.get("color"),
+            "unit": meta.unit, "decimals": meta.decimals, "color": spec.get("color"), "recording": meta.recording,
             "points": await src.points(spec, meta, start, end, bucket),
             # The newest raw value, only for a window that ends now (the chart's "now" figure).
             "last": await src.latest(spec, meta, start, end) if end == now_s else None,

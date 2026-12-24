@@ -24,6 +24,8 @@ DEFAULTS: dict[str, Any] = {
     # How long chart data is kept (0 = forever): device readings and recorded API values.
     "readings_retention_days": 30,
     "history_retention_days": 365,
+    "log_retention_days": 30,
+    "task_runs_retention_days": 30,
 }
 
 LOG_LEVELS = ("debug", "info", "warn", "error")
@@ -65,6 +67,8 @@ async def get_all_settings() -> dict[str, Any]:
                                                  DEFAULTS["task_revert_retry_minutes"])),
         "readings_retention_days": as_int("readings_retention_days"),
         "history_retention_days": as_int("history_retention_days"),
+        "log_retention_days": as_int("log_retention_days"),
+        "task_runs_retention_days": as_int("task_runs_retention_days"),
     }
 
 

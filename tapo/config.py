@@ -52,8 +52,6 @@ class Config:
     #: Mark the admin cookie `Secure` (set when the app is served over HTTPS only).
     cookie_secure: bool
 
-    #: Fallback poll interval when the database has no value (DB setting wins).
-    poll_interval_env: int | None
     #: Run the background scheduler (polling, rules, timers, widget refresh).
     scheduler_enabled: bool
 
@@ -83,7 +81,6 @@ def load_config() -> Config:
         port=_int("PORT", 3000) or 3000,
         forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1"),
         cookie_secure=_bool("COOKIE_SECURE", False),
-        poll_interval_env=_int("POLL_INTERVAL_SECONDS", None),
         # A dry run must never start the scheduler: it would poll and switch for real.
         scheduler_enabled=_bool("SCHEDULER_ENABLED", True) and not dry_run,
         dry_run=dry_run,

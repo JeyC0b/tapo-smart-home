@@ -1,18 +1,18 @@
-"""/api/widgets — dashboard widgets, HTTP widget values and the server-side proxy."""
+"""/api/widgets — dashboard widgets, HTTP widget values and chart data."""
 
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from fastapi import APIRouter
 from starlette.requests import Request
 
-from ... import db, history
-from ...errors import bad_request, fail
-from ...net_guard import UnsafeUrlError, assert_public_url, pick_json, safe_fetch
+from ... import db, history, layout, widget_cache
+from ...errors import fail, invalid
 from ...util import dumps, parse_json, to_number
-from ...widget_cache import get_widget_value
-from ..common import AppJSON, is_admin, ok, path_id, read_obj
+from ..common import AppJSON, is_admin, ok, path_id, read_obj, text_or_none
+from .devices_api import GRID, grid_value
 
 router = APIRouter()
 
@@ -31,126 +31,91 @@ async def _require_db_kind(kind: str) -> None:
         "SELECT COLUMN_TYPE AS t FROM information_schema.COLUMNS"
         " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'app_widgets' AND COLUMN_NAME = 'kind'"
     )
-    t = (row or {}).get("t") or ""
-    t = t.decode() if isinstance(t, bytes) else str(t)
-    _db_kinds = frozenset(v.replace("''", "'") for v in re.findall(r"'((?:[^']|'')*)'", t))
+    _db_kinds = frozenset(v.replace("''", "'") for v in re.findall(r"'((?:[^']|'')*)'", str((row or {}).get("t") or "")))
     if kind not in _db_kinds:
         fail(409, "migration_required",
              "The database schema is out of date: run `python -m tapo migrate` on the server.")
 
 
-PATCHABLE = ("title", "config", "kind", "pos_x", "pos_y", "width", "height",
-             "on_home", "home_x", "home_y", "home_width", "home_height", "enabled")
-
-
 @router.get("/api/widgets")
 async def widgets_list():
     rows = await db.q(
-        """SELECT id, kind, title, config, on_home, home_x, home_y, home_width, home_height,
-                  pos_x, pos_y, width, height, enabled, created_at
+        """SELECT id, kind, title, config, on_home, home_x, home_y, home_width, home_height, enabled, created_at
              FROM app_widgets ORDER BY id DESC"""
     )
     return AppJSON({"widgets": [{**r, "config": parse_json(r.get("config"), None)} for r in rows]})
 
 
+async def _values(b: dict[str, Any], kind: str) -> dict[str, Any]:
+    v: dict[str, Any] = {}
+    if "kind" in b:
+        if kind not in KINDS:
+            invalid("kind")
+        await _require_db_kind(kind)
+        v["kind"] = kind
+    if "title" in b:
+        v["title"] = text_or_none(b["title"], 128)
+    if "config" in b:
+        cfg = b["config"] if isinstance(b["config"], dict) else {}
+        if kind != "http":  # typed before another kind was chosen; it may contain an API key
+            cfg = {k: x for k, x in cfg.items() if k not in widget_cache.SOURCE_KEYS}
+        v["config"] = dumps(history.sanitize_chart_config(cfg) if kind == "chart" else cfg)
+    for k in ("on_home", "enabled"):
+        if k in b:
+            v[k] = 1 if b[k] else 0
+    for k in GRID:
+        if k in b:
+            v[k] = grid_value(k, b[k])
+    return v
+
+
 @router.post("/api/widgets")
 async def widgets_create(request: Request):
     b = await read_obj(request)
-    kind = str(b.get("kind") or "")
-    if kind not in KINDS:
-        fail(400, "invalid_input", "Invalid widget type.")
-    await _require_db_kind(kind)
-    title = str(b.get("title") or "")[:128] or None
-    cfg = b.get("config")
-    if kind == "chart":
-        cfg = history.sanitize_chart_config(cfg)
-    config = dumps(cfg) if isinstance(cfg, dict) else None
-    _, wid = await db.execute(
-        "INSERT INTO app_widgets (kind, title, config, on_home, enabled) VALUES (%s,%s,%s,%s,%s)",
-        (kind, title, config, 1 if b.get("on_home") else 0, 0 if b.get("enabled") in (0, False) else 1),
-    )
-    return ok({"ok": True, "id": wid})
+    values = await _values({"kind": "", **b}, str(b.get("kind") or ""))
 
+    async def run(c: db.TxConn) -> int:
+        _, wid = await c.execute(
+            f"INSERT INTO app_widgets ({', '.join(values)}) VALUES ({', '.join(['%s'] * len(values))})",
+            tuple(values.values()))
+        if values.get("on_home") and not values.keys() & GRID.keys():
+            await layout.settle(c, "app_widgets", wid)
+        return wid
 
-@router.patch("/api/widgets/positions")
-async def widgets_positions(request: Request):
-    b = await read_obj(request)
-    if not isinstance(b.get("positions"), list):
-        bad_request("positions[] required")
-
-    def i(v, lo: int | None = None) -> int:
-        n = int(to_number(v) or 0)
-        return max(lo, n) if lo is not None else n
-
-    async def run(c: db.TxConn) -> None:
-        for p in b["positions"]:
-            if not isinstance(p, dict) or not p.get("id"):
-                continue
-            await c.execute(
-                "UPDATE app_widgets SET pos_x=%s, pos_y=%s, width=%s, height=%s WHERE id=%s",
-                (i(p.get("pos_x")), i(p.get("pos_y")), i(p.get("width"), 1), i(p.get("height"), 1), i(p.get("id"))),
-            )
-
-    await db.tx(run)
-    return ok()
-
-
-@router.get("/api/widgets/proxy")
-async def widgets_proxy(request: Request):
-    target = request.query_params.get("url")
-    json_path = request.query_params.get("json_path") or ""
-    if not target:
-        bad_request("url required")
-    try:
-        await assert_public_url(target)
-    except UnsafeUrlError as e:
-        bad_request(str(e))
-    try:
-        r = await safe_fetch(target)
-    except Exception as e:  # noqa: BLE001
-        return AppJSON({"ok": False, "error": str(e) or type(e).__name__})
-    if not r.ok:
-        return AppJSON({"ok": False, "status": r.status, "error": r.reason})
-    if "application/json" in r.content_type or json_path:
-        try:
-            data = r.json()
-        except ValueError:
-            return AppJSON({"ok": False, "error": "Response is not valid JSON."})
-        return AppJSON({"ok": True, "value": pick_json(data, json_path) if json_path else data, "raw": data})
-    return AppJSON({"ok": True, "value": r.text().strip()[:500], "raw": None})
+    return ok({"ok": True, "id": await db.tx(run)})
 
 
 @router.patch("/api/widgets/{widget_id}")
 async def widgets_update(widget_id: str, request: Request):
+    """Besides the columns: {reset_history: true} deletes the recorded values of an HTTP widget."""
     wid = path_id(widget_id)
     b = await read_obj(request)
-    if "config" in b:
-        kind = b.get("kind")
-        if kind is None:
-            kind = ((await db.q1("SELECT kind FROM app_widgets WHERE id = %s", (wid,))) or {}).get("kind")
-        if kind == "chart":
-            b["config"] = history.sanitize_chart_config(b["config"])
-    sets, args = [], []
-    for k in PATCHABLE:
-        if k not in b:
-            continue
-        v = b[k]
-        if k == "config":
-            v = dumps(v) if isinstance(v, (dict, list)) else v
-        elif k == "kind":
-            if v not in KINDS:
-                fail(400, "invalid_input", "Invalid widget type.")
-            await _require_db_kind(v)
-        elif k in ("on_home", "enabled"):
-            v = 1 if v else 0
-        elif k == "title":
-            v = str(v or "")[:128] or None
-        sets.append(f"{k} = %s")
-        args.append(v)
-    if not sets:
+    old = await db.q1("SELECT * FROM app_widgets WHERE id = %s", (wid,))
+    if not old:
+        fail(404, "not_found", "Widget not found.")
+    values = await _values(b, str(b.get("kind") or old["kind"]))
+    if not values:
         fail(400, "no_changes", "No changes provided.")
-    args.append(wid)
-    await db.execute(f"UPDATE app_widgets SET {', '.join(sets)} WHERE id = %s", args)
+    new_source = False
+    if old["kind"] == "http" and "config" in values:
+        before, after = parse_json(old["config"], {}) or {}, parse_json(values["config"], {}) or {}
+        if any((before.get(k) or None) != (after.get(k) or None) for k in widget_cache.SOURCE_KEYS):
+            # Another source: its predecessor's value must not be shown under the new unit.
+            values.update(cached_value=None, cached_at=None, cache_error=None)
+            new_source = True
+
+    async def run(c: db.TxConn) -> None:
+        await c.execute(f"UPDATE app_widgets SET {', '.join(f'{k} = %s' for k in values)} WHERE id = %s",
+                        (*values.values(), wid))
+        appears = (values.get("on_home") and not old["on_home"]) or (values.get("enabled") and not old["enabled"])
+        if appears and not values.keys() & GRID.keys():
+            await layout.settle(c, "app_widgets", wid)
+
+    await db.tx(run)
+    if new_source:
+        widget_cache.forget(wid)
+    if b.get("reset_history"):
+        await history.delete_series(f"widget:{wid}")
     return ok()
 
 
@@ -158,16 +123,26 @@ async def widgets_update(widget_id: str, request: Request):
 async def widgets_delete(widget_id: str):
     wid = path_id(widget_id)
     await db.execute("DELETE FROM app_widgets WHERE id = %s", (wid,))
+    widget_cache.forget(wid)
     await history.delete_series(f"widget:{wid}")
     return ok()
 
 
+@router.post("/api/widgets/test")
+async def widgets_test(request: Request):
+    """Try the source of an HTTP widget that has not been saved yet: {config}."""
+    b = await read_obj(request)
+    good, result = await widget_cache.fetch_widget(b["config"] if isinstance(b.get("config"), dict) else {})
+    return AppJSON({"ok": good, "value": result if good else None, "error": None if good else result})
+
+
 @router.get("/api/widgets/{widget_id}/value")
 async def widgets_value(widget_id: str, request: Request):
-    n = to_number(widget_id)
-    if not n:
-        return AppJSON({"ok": False, "error": "invalid id"}, status_code=400)
-    r = await get_widget_value(int(n), request.query_params.get("force") == "1")
+    """Stored value of an HTTP widget. ?force=1 (admin) waits for a fresh one."""
+    admin = is_admin(request)
+    r = await widget_cache.get_widget_value(path_id(widget_id), admin and request.query_params.get("force") == "1")
+    if r is None or not (admin or (r["enabled"] and r["on_home"])):
+        fail(404, "not_found", "Widget not found.")
     return AppJSON({"ok": not r["error"], "value": r["value"], "cached_at": r["cached_at"],
                     "error": r["error"], "refreshed": r["refreshed"]})
 
@@ -176,12 +151,12 @@ async def widgets_value(widget_id: str, request: Request):
 async def widgets_history(widget_id: str, request: Request):
     """Chart data of a saved chart widget: ?range=24h|…&end=<epoch ms> (default now)."""
     wid = path_id(widget_id)
-    w = await db.q1("SELECT id, config, enabled FROM app_widgets WHERE id = %s AND kind = 'chart'", (wid,))
-    if not w or (not w.get("enabled") and not is_admin(request)):
+    w = await db.q1("SELECT id, config, enabled, on_home FROM app_widgets WHERE id = %s AND kind = 'chart'", (wid,))
+    if not w or not (is_admin(request) or (w["enabled"] and w["on_home"])):
         fail(404, "not_found", "Chart not found.")
     cfg = history.sanitize_chart_config(parse_json(w.get("config"), {}))
     qp = request.query_params
-    return AppJSON(await history.query(cfg["series"], qp.get("range") or cfg.get("range"), qp.get("end")))
+    return AppJSON(await history.query(cfg["series"], qp.get("range") or cfg.get("range"), to_number(qp.get("end"))))
 
 
 @router.post("/api/history/query")

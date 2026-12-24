@@ -29,16 +29,21 @@ env = Environment(
 
 
 @cache
-def _asset_hash(path: str) -> str:
+def _file_hash(path: str, mtime_ns: int) -> str:
+    return hashlib.sha256((STATIC_DIR / path).read_bytes()).hexdigest()[:10]
+
+
+def asset_hash(path: str) -> str:
+    """Content hash of a static file; a file changed under a running server gets a new one, as templates do."""
     try:
-        return hashlib.sha256((STATIC_DIR / path).read_bytes()).hexdigest()[:10]
+        return _file_hash(path, (STATIC_DIR / path).stat().st_mtime_ns)
     except OSError:
         return __version__
 
 
 def static_url(path: str) -> str:
     """URL of a static asset with a content hash, so browsers never run stale JS/CSS."""
-    return f"/static/{path}?v={_asset_hash(path)}"
+    return f"/static/{path}?v={asset_hash(path)}"
 
 
 def script_json(value: Any) -> Markup:

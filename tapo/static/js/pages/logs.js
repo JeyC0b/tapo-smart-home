@@ -1,4 +1,5 @@
 document.addEventListener('alpine:init', () => {
+  let seq = 0;  // number of the newest request; the user's own choice always wins over the timer
   Alpine.data('logsPage', () => ({
     data: pageData(),
     autoRefresh: true,
@@ -14,7 +15,7 @@ document.addEventListener('alpine:init', () => {
     init() {
       this.syncForm();
       this._timer = setInterval(() => {
-        if (this.autoRefresh && !document.hidden) this.refresh();
+        if (this.autoRefresh && !document.hidden && !this.loading) this.refresh();
       }, 5000);
       this._onPop = () => this.refresh(true);
       window.addEventListener('popstate', this._onPop);
@@ -33,16 +34,16 @@ document.addEventListener('alpine:init', () => {
     },
 
     async refresh(syncForm = false) {
-      if (this.loading) return;
+      const my = ++seq;
       this.loading = true;
       try {
         const d = await reloadPage();
-        if (d) {
+        if (d && my === seq) {
           this.data = d;
           if (syncForm) this.syncForm();
         }
       } finally {
-        this.loading = false;
+        if (my === seq) this.loading = false;
       }
     },
 

@@ -9,11 +9,15 @@ table, so each file must be safe to re-run:
 - one-off data changes guarded by a flag in `app_settings` (see v8) or by a `WHERE` that
   matches only rows still needing the change (see v13).
 
+Migrations run before the new version of the app starts, so they must also keep the running
+one working: add columns with defaults, do not rename or drop what it still reads.
+
 ENUM columns: an `ALTER TABLE … MODIFY … ENUM(…)` from an old file lists fewer values
 than the column has today. The runner rewrites such a statement to keep every current
 value (`tapo/migrate.py: never_narrow_enum`), because MariaDB outside strict SQL mode
 would otherwise blank every row holding a dropped value. Still: when adding a value,
-list **all** values in the new migration and also update `db/schema.sql`.
+list **all** values in the new migration and also update `db/schema.sql`. (`tests/test_migrate.py`
+checks that no file here can drop a value of the current schema.)
 
 ```bash
 python -m tapo migrate --dry-run   # print the statements, execute nothing

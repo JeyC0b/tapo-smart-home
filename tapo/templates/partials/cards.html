@@ -1,7 +1,9 @@
 {#
-  Device and group cards. Arguments are JavaScript expressions evaluated in the
-  caller's Alpine scope; logic lives in static/js/cards.js. Import with context:
+  Device and group cards of the home page. Arguments are JavaScript expressions
+  evaluated in the caller's Alpine scope; logic lives in static/js/cards.js. Import with context:
     {% from "partials/cards.html" import device_card, group_card with context %}
+  A card fills its tile. The smallest tile (three rows of the grid) holds the buttons and
+  either two lines of badges or one line and the running countdowns.
 #}
 
 {% macro _light_panel() %}
@@ -28,13 +30,15 @@
     <input type="range" :min="ctRange[0]" :max="ctRange[1]" step="100" x-model.number="ctemp" class="w-full"
            @change="applyLight({ color_temp: ctemp })">
   </div>
-  <div x-show="effects.length > 0">
-    <div class="label">{{ t('device_card.effect') }}</div>
-    <select class="input" @change="applyLight({ effect: $event.target.value })">
-      <option value="">{{ t('device_card.effect_none') }}</option>
-      <template x-for="effect in effects" :key="effect"><option :value="effect" x-text="effect"></option></template>
-    </select>
-  </div>
+  <template x-if="effects.length > 0">
+    <div>
+      <div class="label">{{ t('device_card.effect') }}</div>
+      <select class="input" @change="effect = $event.target.value; applyLight({ effect })">
+        <option value="Off" :selected="effect === 'Off'">{{ t('device_card.effect_none') }}</option>
+        <template x-for="e in effects" :key="e"><option :value="e" x-text="e" :selected="effect === e"></option></template>
+      </select>
+    </div>
+  </template>
 </div>
 {% endmacro %}
 
@@ -70,16 +74,32 @@
         aria-label="{{ t(label_key) }}" :aria-pressed="!!({{ on_expr }})" :aria-busy="busyKind === 'toggle'"
         :title="canControl ? '' : t('{{ locked_key }}')"
         class="toggle-pill"
-        :class="[canControl && ({{ enabled_expr }}) && !busy ? 'toggle-pill-active' : '', !canControl ? 'cursor-not-allowed opacity-50' : '', ({{ on_expr }}) ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700']">
+        :class="[canControl && ({{ enabled_expr }}) && !busy ? 'toggle-pill-active' : '', !canControl || !({{ enabled_expr }}) ? 'cursor-not-allowed opacity-50' : '', ({{ on_expr }}) ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700']">
   <span class="toggle-knob" :class="({{ on_expr }}) ? 'left-8' : 'left-1'">
     <span x-show="busyKind === 'toggle'" class="inline-flex text-slate-500" x-html="spinnerSvg(14)"></span>
   </span>
 </button>
 {% endmacro %}
 
+{% macro _locked() %}
+<span x-show="!canControl" class="badge-warn gap-1">{{ icon('lock', 11) }}{{ t('devices.admin_only') }}</span>
+{% endmacro %}
+
+{# Running countdowns, each with its cancel button. #}
+{% macro _countdowns() %}
+<div x-show="countdowns.length" class="mt-1 flex flex-wrap gap-1">
+  <template x-for="c in countdowns" :key="c.id">
+    <span class="badge-warn gap-1" :title="countdownText(c)">{{ icon('refresh', 11) }}<span x-text="countdownShort(c)"></span>
+      <button type="button" x-show="canControl" class="-mr-1 inline-flex rounded-full p-0.5 hover:bg-amber-200 dark:hover:bg-amber-800" :disabled="busy"
+              title="{{ t('device_card.countdown_cancel') }}" aria-label="{{ t('device_card.countdown_cancel') }}" @click="cancelCountdown(c)">{{ icon('x', 11) }}</button>
+    </span>
+  </template>
+</div>
+{% endmacro %}
+
 {# ---------------------------------------------------------------- device #}
 {% macro device_card(dev) %}
-<div x-data="deviceCard(() => {{ dev }})" class="card card-hover" :class="panel !== 'none' ? 'relative z-30' : ''">
+<div x-data="deviceCard(() => {{ dev }})" @close-panels.window="panel = 'none'" class="card card-hover flex min-h-full flex-col p-3" :class="panel !== 'none' ? 'relative z-30' : ''">
   <div class="flex items-start justify-between gap-3">
     <div class="min-w-0 flex-1">
       <div class="flex items-center gap-2">
@@ -87,11 +107,12 @@
         <span class="truncate font-semibold" x-text="name"></span>
       </div>
       <div class="mt-0.5 flex flex-wrap gap-1 text-xs text-slate-500">
-        <span class="badge-off" x-text="device.kind"></span>
+        <span x-show="!countdowns.length" class="badge-off" x-text="kindLabel(device.kind)"></span>
         <span :class="device.online ? 'badge-on' : 'badge-err'" x-text="device.online ? t('common.online') : t('common.offline')"></span>
-        <span x-show="isMomentary" class="badge-warn">{{ t('device_card.button_label') }}</span>
-        <span x-show="device.energy_w != null" class="badge-off" x-text="device.energy_w + ' W'"></span>
-        <span x-show="device.battery != null" class="badge-off inline-flex items-center gap-1">{{ icon('battery', 11) }}<span x-text="device.battery + '%'"></span></span>
+        <span x-show="!device.online && device.last_seen_at && !countdowns.length" class="max-w-full truncate" x-text="t('device_card.last_seen', { ago: fmtAgo(device.last_seen_at) })"></span>
+        <span x-show="device.online && device.energy_w != null" class="badge-off" x-text="fmtNum(device.energy_w, 1) + ' W'"></span>
+        <span x-show="device.online && device.battery != null" class="badge-off inline-flex items-center gap-1">{{ icon('battery', 11) }}<span x-text="device.battery + ' %'"></span></span>
+        {{ _locked() }}
       </div>
     </div>
     <span x-show="device.kind === 'button' || isMomentary" class="badge-warn inline-flex shrink-0 items-center gap-1"
@@ -101,7 +122,9 @@
     </template>
   </div>
 
-  <div class="mt-3 flex flex-wrap gap-1.5">
+  {{ _countdowns() }}
+
+  <div class="mt-auto flex flex-wrap gap-1.5 pt-2">
     <button type="button" x-show="canControl && hasLight" class="btn-ghost text-xs" @click="togglePanel('light')">
       <span class="inline-flex" x-html="busyKind === 'light' ? spinnerSvg(12) : iconSvg('bulb', 12)"></span>{{ t('device_card.light') }}
     </button>
@@ -109,7 +132,7 @@
       <span class="inline-flex" x-html="busyKind === 'fan' ? spinnerSvg(12) : iconSvg('fan', 12)"></span>{{ t('device_card.speed') }}
     </button>
     <button type="button" x-show="canControl && caps.can_toggle && !isMomentary" class="btn-ghost text-xs" @click="togglePanel('countdown')">
-      <span class="inline-flex" x-html="busyKind === 'countdown' ? spinnerSvg(12) : iconSvg('refresh', 12)"></span>{{ t('device_card.timer') }}
+      <span class="inline-flex" x-html="busyKind === 'countdown' || busyKind === 'cancel' ? spinnerSvg(12) : iconSvg('refresh', 12)"></span>{{ t('device_card.timer') }}
     </button>
   </div>
 
@@ -126,31 +149,35 @@
 
 {# ----------------------------------------------------------------- group #}
 {% macro group_card(group, devices, state, appearance) %}
-<div x-data="groupCard(() => {{ group }}, () => {{ devices }}, () => {{ state }}, () => {{ appearance }})"
-     class="card card-hover" :class="panel !== 'none' ? 'relative z-30' : ''">
+<div x-data="groupCard(() => {{ group }}, () => {{ devices }}, () => {{ state }}, () => {{ appearance }})" @close-panels.window="panel = 'none'"
+     class="card card-hover flex min-h-full flex-col p-3" :class="panel !== 'none' ? 'relative z-30' : ''">
   <div class="flex items-start justify-between gap-3">
     <div class="min-w-0 flex-1">
       <div class="flex items-center gap-2">
-        <span class="inline-flex text-slate-400">{{ icon('layers', 14) }}</span>
+        <span class="inline-flex text-slate-400" x-html="iconSvg(overlay, 14)"></span>
         <span class="inline-flex" :class="iconClass" x-html="iconSvg(appearance, 20)"></span>
         <span class="truncate font-semibold" x-text="group.name"></span>
       </div>
       <div class="mt-0.5 flex flex-wrap gap-1 text-xs text-slate-500">
-        <span class="badge-off" x-text="appearance"></span>
-        <span :class="anyOnline ? 'badge-on' : 'badge-err'" x-text="anyOnline ? t('common.online') : t('common.offline')"></span>
+        <span x-show="!countdowns.length" class="badge-off">{{ t('widget_tile.group_label') }}</span>
+        <span x-show="!anyOnline" class="badge-err">{{ t('common.offline') }}</span>
+        <span x-show="anyOnline && offlineCount > 0" class="badge-err" x-text="t('group_card.offline_count', { n: offlineCount })"></span>
         <span x-show="groupState" class="badge-off"
               x-text="groupState ? t('group_card.on_count', { on: groupState.on, total: groupState.total }) : ''"></span>
+        {{ _locked() }}
       </div>
     </div>
     {{ _toggle('group_card.toggle_aria', 'group_card.locked_hint', 'isOn', 'anyOnline') }}
   </div>
 
-  <div class="mt-3 flex flex-wrap gap-1.5">
+  {{ _countdowns() }}
+
+  <div class="mt-auto flex flex-wrap gap-1.5 pt-2">
     <button type="button" x-show="canControl && hasLight" class="btn-ghost text-xs" @click="togglePanel('light')">
       <span class="inline-flex" x-html="busyKind === 'light' ? spinnerSvg(12) : iconSvg('bulb', 12)"></span>{{ t('device_card.light') }}
     </button>
     <button type="button" x-show="canControl" class="btn-ghost text-xs" @click="togglePanel('countdown')">
-      <span class="inline-flex" x-html="busyKind === 'countdown' ? spinnerSvg(12) : iconSvg('refresh', 12)"></span>{{ t('device_card.timer') }}
+      <span class="inline-flex" x-html="busyKind === 'countdown' || busyKind === 'cancel' ? spinnerSvg(12) : iconSvg('refresh', 12)"></span>{{ t('device_card.timer') }}
     </button>
   </div>
 

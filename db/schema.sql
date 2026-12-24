@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS app_devices (
   energy_today          DECIMAL(10,3) NULL,
   energy_month          DECIMAL(10,3) NULL,
   last_seen_at          DATETIME     NULL,
+  last_command_at       DATETIME     NULL,     -- when the newest command was meant to happen (v14)
   -- Home-screen layout.
   home_x                INT          NOT NULL DEFAULT 0,
   home_y                INT          NOT NULL DEFAULT 0,
@@ -76,7 +77,8 @@ CREATE TABLE IF NOT EXISTS app_readings (
   energy_w    DECIMAL(8,2) NULL,
   created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_read_dev FOREIGN KEY (device_id) REFERENCES app_devices(id) ON DELETE CASCADE,
-  INDEX idx_dev_time (device_id, created_at)
+  INDEX idx_dev_time (device_id, created_at),
+  INDEX idx_created (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ---- Automation rules and conditions.
@@ -176,6 +178,7 @@ CREATE TABLE IF NOT EXISTS app_scheduled_tasks (
   repeat_kind               ENUM('once','minutely','hourly','daily','weekly','monthly')
                                                              NOT NULL DEFAULT 'once',
   repeat_interval           INT NOT NULL DEFAULT 1,
+  repeat_day                TINYINT NULL,             -- monthly timers: the wanted day (29-31 clamp in short months)
   repeat_until              DATETIME NULL,
   days_mask                 TINYINT NOT NULL DEFAULT 127,
   is_random                 TINYINT(1) NOT NULL DEFAULT 0,
@@ -195,11 +198,14 @@ CREATE TABLE IF NOT EXISTS app_scheduled_tasks (
   error_message             VARCHAR(512) NULL,
   created_at                DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   executed_at               DATETIME NULL,
-  rule_id                   INT NULL,
+  rule_id                   INT NULL,                 -- counter-actions and retries queued by a rule
+  origin                    VARCHAR(32) NULL,         -- countdown of a card: 'device:<id>' / 'group:<id>'
   CONSTRAINT fk_sched_dev FOREIGN KEY (device_id) REFERENCES app_devices(id) ON DELETE CASCADE,
   INDEX idx_status_run (status, run_at),
   INDEX idx_status_retry (status, retry_at),
-  INDEX idx_parent (parent_task_id)
+  INDEX idx_parent (parent_task_id),
+  INDEX idx_rule (rule_id, status),
+  INDEX idx_origin (origin, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ---- Per-task execution log.
@@ -212,7 +218,8 @@ CREATE TABLE IF NOT EXISTS app_task_runs (
   error_message VARCHAR(512) NULL,
   ran_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_run_task FOREIGN KEY (task_id) REFERENCES app_scheduled_tasks(id) ON DELETE CASCADE,
-  INDEX idx_task (task_id, ran_at)
+  INDEX idx_task (task_id, ran_at),
+  INDEX idx_ran (ran_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ---- Application logs.
@@ -224,7 +231,8 @@ CREATE TABLE IF NOT EXISTS app_logs (
   meta       JSON NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX idx_created (created_at),
-  INDEX idx_level (level)
+  INDEX idx_level (level),
+  INDEX idx_source (source)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ---- Key/value application settings.
@@ -255,6 +263,12 @@ INSERT IGNORE INTO app_settings (k,v) VALUES
   ('default_language','en'),
   ('admin_password_hash',''),
   ('admin_password_salt','');
+
+-- The grid of this file has 40 px rows already. Without the flag, v8 would double the layout of an
+-- installation that was created from this file (older databases do not have the column yet).
+INSERT IGNORE INTO app_settings (k, v)
+  SELECT 'migrated_v8_grid40', '1' FROM information_schema.COLUMNS
+   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'app_devices' AND COLUMN_NAME = 'poll_interval_seconds';
 
 -- ---- Dashboard widgets.
 CREATE TABLE IF NOT EXISTS app_widgets (

@@ -8,8 +8,10 @@ from typing import Any
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ..errors import bad_request
+from ..errors import invalid
 from ..util import dumps, to_number
+
+MAX_ID = 2**31 - 1
 
 
 class AppJSON(JSONResponse):
@@ -47,9 +49,16 @@ def password_set(request: Request) -> bool:
 
 def path_id(raw: Any) -> int:
     n = to_number(raw)
-    if n is None or n != int(n):
-        bad_request("invalid id")
+    if n is None or n != int(n) or not 0 < n <= MAX_ID:
+        invalid("id")
     return int(n)
+
+
+def text_or_none(v: Any, limit: int) -> str | None:
+    """Trimmed text cut to the length of its column; empty or not a text → None."""
+    if isinstance(v, bool) or not isinstance(v, (str, int, float)):
+        return None
+    return str(v).strip()[:limit] or None
 
 
 def is_number(v: Any) -> bool:
@@ -59,4 +68,4 @@ def is_number(v: Any) -> bool:
 
 def query_int(request: Request, name: str, default: int) -> int:
     n = to_number(request.query_params.get(name))
-    return default if n is None else int(n)
+    return default if n is None else int(max(-MAX_ID, min(MAX_ID, n)))

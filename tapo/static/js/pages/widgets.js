@@ -35,7 +35,6 @@ document.addEventListener('alpine:init', () => {
         decimals: 1,
         show_refresh_time: false,
         layout: 'inline',
-        show_name: false,
         prefix_size: 'md', prefix_weight: 'normal', prefix_color: 'muted',
         suffix_size: 'md', suffix_weight: 'normal', suffix_color: 'muted',
       };
@@ -55,6 +54,9 @@ document.addEventListener('alpine:init', () => {
   }
 
   const blank = () => ({ id: 0, kind: 'label', title: '', config: defaultConfig('label'), enabled: 1, on_home: 0 });
+  // What decides where an HTTP value comes from (widget_cache.SOURCE_KEYS).
+  const SOURCE_KEYS = ['url', 'method', 'post_body', 'post_content_type', 'json_path'];
+  const sourceOf = cfg => JSON.stringify(SOURCE_KEYS.map(k => (cfg && cfg[k]) || null));
 
   // Device kinds with an on/off state worth charting (share of time switched on).
   const SWITCHABLE = ['plug', 'switch', 'bulb', 'strip', 'fan'];
@@ -69,8 +71,11 @@ document.addEventListener('alpine:init', () => {
       editing: false,
       draft: blank(),
       saving: false,
+      test: null,          // result of "Try the source": {value, error, cached_at}
+      testing: false,
 
       init() {
+        Object.assign(this.httpData, this.data.httpValues || {});
         // Live values of the HTTP widgets (from the server-side cache).
         loader = WidgetTile.createHttpLoader(
           this.httpData,
@@ -91,6 +96,7 @@ document.addEventListener('alpine:init', () => {
       // ---------------------------------------------------------------- editor
       startCreate() {
         this.draft = blank();
+        this.test = null;
         this.editing = true;
       },
       startEdit(w) {
@@ -98,6 +104,11 @@ document.addEventListener('alpine:init', () => {
         if (!draft.config || typeof draft.config !== 'object' || Array.isArray(draft.config)) draft.config = {};
         // Fill in defaults (everything already set is kept).
         const def = defaultConfig(w.kind);
+        if (w.kind === 'label' && !Array.isArray(draft.config.items)) {
+          // A label of the older format: take its text over instead of the sample.
+          def.items = [{ type: 'text', text: String(draft.config.text || w.title || ''), size: '2xl', weight: 'bold', align: 'center', color: 'default' }];
+        }
+        this.test = null;
         for (const k in def) if (!(k in draft.config)) draft.config[k] = def[k];
         this.draft = draft;
         this.editing = true;
@@ -105,6 +116,23 @@ document.addEventListener('alpine:init', () => {
       cancelEdit() {
         this.editing = false;
         this.draft = blank();
+        this.test = null;
+      },
+
+      // ---- HTTP source
+      get draftValue() { return this.test || (this.draft.id ? this.httpData[this.draft.id] : null); },
+      async trySource() {
+        if (this.testing) return;
+        this.testing = true;
+        const draft = this.draft;
+        try {
+          const r = await api.post('/api/widgets/test', { config: draft.config });
+          if (this.draft !== draft) return;  // another widget is being edited by now
+          if (!r.ok) { toast.error(r.error); return; }
+          this.test = { value: r.data.value, error: r.data.error, cached_at: null };
+        } finally {
+          this.testing = false;
+        }
       },
       changeKind(k) {
         const c = this.draft.config || {};
@@ -119,13 +147,23 @@ document.addEventListener('alpine:init', () => {
         draft.title = w.title || '';
         draft.config = defaultConfig('chart');
         draft.config.series = [{ source: 'widget', widget_id: w.id, label: '', color: TapoChart.PALETTE[0] }];
+        this.test = null;
         this.draft = draft;
         this.editing = true;
       },
 
       // Chart widget series.
       get httpWidgets() { return this.data.widgets.filter(w => w.kind === 'http'); },
-      get chartDevices() { return this.data.devices.filter(d => this.metricsOf(d).length); },
+      sourceLabel(w) {
+        const name = w.title || `#${w.id}`;
+        return w.enabled && w.config.record_history !== false ? name : `${name} — ${t('widgets.not_recording')}`;
+      },
+      /** Charts that draw the values of an HTTP widget. */
+      chartsOf(w) {
+        return this.data.widgets.filter(c => c.kind === 'chart'
+          && ((c.config && c.config.series) || []).some(s => s.source === 'widget' && Number(s.widget_id) === w.id));
+      },
+      chartDevicesFor(s) { return offered(this.data.devices, s.device_id).filter(d => this.metricsOf(d).length); },
       get seriesFull() { return (this.draft.config.series || []).length >= TapoChart.MAX_SERIES; },
       metricsOf(d) {
         const out = [];
@@ -205,6 +243,12 @@ document.addEventListener('alpine:init', () => {
             config: d.config || {},
             enabled: d.enabled ? 1 : 0,
           };
+          if (d.kind === 'label') { delete body.config.text; delete body.config.fontSize; }  // older format, now in the items
+          const old = isNew ? null : this.data.widgets.find(w => w.id === d.id);
+          if (d.kind === 'http' && old && sourceOf(old.config) !== sourceOf(d.config) && this.chartsOf(old).length) {
+            // One chart line made of two different sources makes no sense.
+            body.reset_history = confirm(t('widgets.source_changed_confirm'));
+          }
           const r = isNew
             ? await api.post('/api/widgets', body)
             : await api.patch(`/api/widgets/${d.id}`, body);
@@ -212,18 +256,23 @@ document.addEventListener('alpine:init', () => {
           const id = isNew ? r.data && r.data.id : d.id;
           const refetch = d.kind === 'http' && d.enabled && id;
           this.cancelEdit();
+          if (refetch) delete this.httpData[id];
           await this.refresh();
-          // The URL / JSON path may have changed: have the server re-read the source now
-          // instead of showing the old cached value until its TTL runs out.
+          // The source may have changed: have the server read it now.
           if (refetch && loader) loader.pull(id, true);
-          if (loader) loader.pullAll();
         } finally {
           this.saving = false;
         }
       },
 
       async del(w) {
-        if (!confirm(t('widgets.delete_confirm', { name: w.title || w.kind }))) return;
+        let msg = t('widgets.delete_confirm', { name: w.title || widgetKindLabel(w.kind) });
+        if (w.kind === 'http') {
+          const charts = this.chartsOf(w).map(c => c.title || `#${c.id}`);
+          msg += `\n\n${t('widgets.delete_history')}`;
+          if (charts.length) msg += ` ${t('widgets.delete_charts', { names: charts.join(', ') })}`;
+        }
+        if (!confirm(msg)) return;
         const r = await api.del(`/api/widgets/${w.id}`);
         if (!r.ok) { toast.error(r.error); return; }
         await this.refresh();
@@ -235,23 +284,11 @@ document.addEventListener('alpine:init', () => {
         await this.refresh();
       },
 
-      // Previews here have no live group state (members are not loaded on this page):
-      // a known group shows 0/0, the home page renders the real state.
-      previewGroupState(cfg) {
-        const gid = Number(cfg && cfg.group_id);
-        if (!gid) return undefined;
-        if (!this.data.groups.some(g => g.id === gid)) return undefined;
-        return { on: 0, total: 0, any_on: false, all_on: false };
-      },
-      previewGroupConfig(cfg) {
-        const gid = Number(cfg && cfg.group_id);
-        if (!gid) return null;
-        const g = this.data.groups.find(x => x.id === gid);
-        return (g && g.config) || null;
-      },
+      groupStateOf(cfg) { return this.data.groupStates[Number(cfg && cfg.group_id)]; },
+      groupOf(cfg) { return this.data.groups.find(g => g.id === Number(cfg && cfg.group_id)) || null; },
 
       deviceLabel(d) {
-        return `${d.room ? `[${d.room}] ` : ''}${d.custom_name || d.tapo_alias || d.device_id} (${d.kind})`;
+        return `${d.room ? `[${d.room}] ` : ''}${nameOf(d)} (${kindLabel(d.kind)})`;
       },
       groupLabel(g) {
         return `${g.room ? `[${g.room}] ` : ''}${g.name}`;

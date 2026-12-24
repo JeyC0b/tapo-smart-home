@@ -8,7 +8,6 @@ guest) client.
 
 from __future__ import annotations
 
-import re
 from typing import Any, NoReturn
 
 from .logger import log
@@ -38,6 +37,11 @@ def bad_request(message: str, status: int = 400) -> NoReturn:
     raise ApiError(status, None, message)
 
 
+def invalid(field: str) -> NoReturn:
+    """A value the UI does not normally send. Translated in general terms; `field` helps API users."""
+    fail(400, "invalid_input", f"Invalid value: {field}.", field=field)
+
+
 class DeviceCommandError(Exception):
     """A device command failed; `kind` maps to the API error code."""
 
@@ -46,15 +50,26 @@ class DeviceCommandError(Exception):
         self.kind = kind
 
 
+# kind of the exception → (HTTP status, code, message)
+_DEVICE_ERRORS = {
+    "not_found": (404, "device_not_found", "Device not found."),
+    "no_hub": (409, "device_no_hub", "Device has no hub assigned."),
+    "not_verified": (502, "device_not_verified", "Device did not confirm the new state."),
+    "unreachable": (502, "device_offline", "The device is offline."),
+    "unsupported": (400, "device_unsupported", "The device does not support this."),
+}
+
+
+def describe(e: BaseException) -> str:
+    """Reason of a failure for the log; a timeout has no text of its own."""
+    return str(e) or type(e).__name__
+
+
 async def device_error(e: BaseException, ctx: str) -> NoReturn:
     """Convert a device/DB/network failure into a clean API error. Always raises."""
-    msg = str(e)
-    kind = getattr(e, "kind", None)
-    if kind == "not_found" or re.search(r"not found", msg, re.I):
-        fail(404, "device_not_found", "Device not found.")
-    if kind == "no_hub" or re.search(r"no hub", msg, re.I):
-        fail(409, "device_no_hub", "Device has no hub assigned.")
-    if kind == "not_verified" or re.search(r"verif", msg, re.I):
-        fail(502, "device_not_verified", "Device did not confirm the new state.")
-    await log("error", "api", f"{ctx} failed", {"err": msg})
-    fail(502, "device_command_failed", "Device command failed.")
+    if isinstance(e, ApiError):
+        raise e
+    kind = str(getattr(e, "kind", "") or "")
+    await log("warn" if kind in _DEVICE_ERRORS else "error", "api", f"{ctx} failed", {"err": describe(e)})
+    status, code, message = _DEVICE_ERRORS.get(kind, (502, "device_command_failed", "Device command failed."))
+    fail(status, code, message)

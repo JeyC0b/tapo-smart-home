@@ -25,7 +25,9 @@ from .config import ROOT, config
 # Duplicates are expected when re-running against an up-to-date database.
 IGNORED_ERRORS = {1050, 1060, 1061}  # table exists, duplicate column, duplicate key
 
-_COMMENT = re.compile(r"(^|\s)--\s.*$")
+# `-- text` and a bare `--` (MariaDB ends a comment line at the newline as well). A bare one that is
+# left in place would hide the statement behind it from `never_narrow_enum`.
+_COMMENT = re.compile(r"(^|\s)--(?:\s.*)?$")
 # ALTER TABLE t MODIFY [COLUMN] c ENUM('a','b',...) ...
 _ENUM_MODIFY = re.compile(
     r"^ALTER\s+TABLE\s+`?(?P<table>\w+)`?\s+MODIFY\s+(?:COLUMN\s+)?`?(?P<column>\w+)`?\s+ENUM\s*\((?P<values>[^)]*)\)",
@@ -94,6 +96,12 @@ def run(only: str | None = None, dry_run: bool = False) -> int:
     )
     failed = 0
     try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT VERSION()")
+            version = str(cur.fetchone()[0])
+        if "mariadb" not in version.lower():
+            print(f"Warning: this is not MariaDB ({version}). The migrations use MariaDB syntax "
+                  "(ADD COLUMN IF NOT EXISTS) and will partly fail.", file=sys.stderr)
         for file in migration_files(only):
             rel = file.relative_to(ROOT)
             stmts = statements(file.read_text(encoding="utf-8"))

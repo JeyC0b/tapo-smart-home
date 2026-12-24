@@ -49,17 +49,17 @@
         <option value="500">500</option>
       </select>
     </div>
-    <div class="flex items-end gap-2 sm:col-span-5">
+    <div class="flex flex-wrap items-center gap-2 sm:col-span-5">
       <button type="submit" class="btn-primary">{{ icon('search', 14) }}{{ t('logs.apply_filter') }}</button>
       <button type="button" class="btn-ghost" @click="resetFilters()">{{ t('logs.clear') }}</button>
-      <div class="ml-auto self-center text-xs text-slate-500"
+      <div class="ml-auto text-xs text-slate-500"
            x-text="t('logs.total_records', { total: data.total, page: data.page, pages: data.totalPages })"></div>
     </div>
   </form>
 
   <div class="card overflow-x-auto">
-    <table class="w-full text-sm">
-      <thead class="text-left text-xs text-slate-500 uppercase">
+    <table class="block w-full text-sm sm:table">
+      <thead class="hidden text-left text-xs text-slate-500 uppercase sm:table-header-group">
         <tr>
           <th class="py-1 pr-2">{{ t('logs.col_time') }}</th>
           <th class="pr-2">{{ t('logs.col_level') }}</th>
@@ -67,15 +67,15 @@
           <th>{{ t('logs.col_message') }}</th>
         </tr>
       </thead>
-      <tbody>
+      <tbody class="block sm:table-row-group">
         <template x-for="l in data.logs" :key="l.id">
-          <tr class="border-t border-slate-100 align-top transition-colors hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/40">
+          <tr class="flex flex-wrap items-center border-t border-slate-100 py-1.5 align-top transition-colors sm:table-row hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/40">
             <td class="py-1 pr-3 font-mono text-xs whitespace-nowrap text-slate-500" x-text="fmtDateTime(l.created_at)"></td>
             <td class="pr-3"><span :class="levelClass(l.level)" x-text="l.level"></span></td>
             <td class="pr-3 text-xs text-slate-500" x-text="l.source"></td>
-            <td>
+            <td class="min-w-0 max-sm:basis-full">
               <div class="flex items-start justify-between gap-2">
-                <div class="break-words" x-text="l.message"></div>
+                <div class="min-w-0 wrap-anywhere" x-text="l.message"></div>
                 <button type="button" x-show="l.meta" class="shrink-0 text-xs text-brand-500 hover:underline"
                         aria-label="{{ t('logs.detail_aria') }}" @click="toggleMeta(l.id)"
                         x-text="expanded[l.id] ? t('logs.hide_detail') : t('logs.show_detail')"></button>
