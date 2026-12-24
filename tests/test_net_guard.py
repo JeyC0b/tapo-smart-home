@@ -4,7 +4,15 @@ import asyncio
 
 import pytest
 
-from tapo.net_guard import UnsafeUrlError, assert_public_url, ip_is_private, pick_json
+from tapo.net_guard import (
+    FetchResult,
+    ResponseTooLargeError,
+    UnsafeUrlError,
+    _read_body,
+    assert_public_url,
+    ip_is_private,
+    pick_json,
+)
 
 
 @pytest.mark.parametrize("ip", [
@@ -38,3 +46,31 @@ def test_pick_json_paths():
     assert pick_json(data, "current.temperature_2m") == 0.6
     assert pick_json(data, "list[1].v") == 2
     assert pick_json(data, "") == data
+
+
+def result(body: bytes, charset=None, content_type="application/json"):
+    return FetchResult(status=200, reason="", content_type=content_type, body=body, charset=charset)
+
+
+def test_answers_with_a_byte_order_mark_nan_or_an_unknown_charset():
+    assert result(b"\xef\xbb\xbf" + b'{"t": 1.5}').json() == {"t": 1.5}
+    assert result(b'{"t": NaN, "u": -Infinity}').json() == {"t": None, "u": None}
+    assert result("21,5 °C".encode(), charset="no-such-charset").text() == "21,5 °C"
+    assert result("č".encode("cp1250"), charset="windows-1250").text() == "č"
+
+
+class Stream:
+    """A response body that arrives in pieces."""
+
+    def __init__(self, *parts):
+        self.parts = parts
+
+    async def iter_chunked(self, _):
+        for p in self.parts:
+            yield p
+
+
+def test_a_body_that_arrives_in_pieces_is_read_whole():
+    assert asyncio.run(_read_body(Stream(b'{"a":', b" 1", b"}"))) == b'{"a": 1}'
+    with pytest.raises(ResponseTooLargeError):
+        asyncio.run(_read_body(Stream(*[b"x" * 400_000] * 3)))
