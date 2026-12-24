@@ -4,6 +4,7 @@
 # From the repository root on the development machine:
 #   git archive --format=tar HEAD | ssh root@SERVER /data/app/tapo/tapo-update.sh "$(git rev-parse --short HEAD) main"
 #   ... tapo-update.sh "<label>" --migrate    when the version changes db/ (see below)
+# (ssh passes the command as one line, so the words of the label arrive one by one: that is fine.)
 # On the server:
 #   /data/app/tapo/tapo-update.sh --rollback  switch back to the previous version (app.prev/)
 #
@@ -17,7 +18,8 @@ set -euo pipefail
 
 T=${TAPO_DIR:-/data/app/tapo}
 UNIT=tapo.service
-URL=http://127.0.0.1:3000/
+PORT=$(sed -nE "s/^[[:space:]]*PORT=[\"']?([0-9]+).*/\1/p" "$T/tapo.env" 2> /dev/null | tail -n 1 || true)
+URL=http://127.0.0.1:${PORT:-3000}/healthz  # 200 only when the app reaches its database
 TEST_PORT=3999
 
 say() { printf '%s %s\n' "$(date +%T)" "$*"; }
@@ -56,8 +58,11 @@ if [ "${1:-}" = --rollback ]; then
 	exit 1
 fi
 
-LABEL=${1:-}
-MIGRATE=${2:-}
+LABEL=
+MIGRATE=
+for arg in "$@"; do
+	if [ "$arg" = --migrate ]; then MIGRATE=--migrate; else LABEL="${LABEL:+$LABEL }$arg"; fi
+done
 if [ -z "$LABEL" ] || [ -t 0 ]; then
 	echo "usage: git archive --format=tar HEAD | $0 <label> [--migrate]"
 	echo "       $0 --rollback"
@@ -113,10 +118,16 @@ if curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:$TEST_PORT/"; then
 fi
 say "test start of the new version (dry run, port $TEST_PORT)"
 systemctl reset-failed tapo-update-test.service 2> /dev/null || true
-systemd-run --quiet --collect --unit=tapo-update-test "${SANDBOX[@]}" -E TAPO_DRY_RUN=1 -E SCHEDULER_ENABLED=0 \
-	"$PY" -m tapo serve --host 127.0.0.1 --port "$TEST_PORT"
+# `env`, not -E: a value in tapo.env would win over -E, and a second scheduler would switch the devices too.
+systemd-run --quiet --collect --unit=tapo-update-test "${SANDBOX[@]}" \
+	/usr/bin/env TAPO_DRY_RUN=1 SCHEDULER_ENABLED=0 "$PY" -m tapo serve --host 127.0.0.1 --port "$TEST_PORT"
 started=0
-answers "http://127.0.0.1:$TEST_PORT/" 30 && started=1
+if answers "http://127.0.0.1:$TEST_PORT/healthz" 30 && answers "http://127.0.0.1:$TEST_PORT/" 5; then
+	case $(curl -fs --max-time 5 "http://127.0.0.1:$TEST_PORT/healthz") in
+		*'"scheduler":false'*) started=1 ;;
+		*) say "the test instance runs a scheduler: stopping it" ;;
+	esac
+fi
 systemctl stop tapo-update-test.service 2> /dev/null || true
 if [ "$started" != 1 ]; then
 	journalctl -u tapo-update-test.service -n 30 --no-pager -o cat || true

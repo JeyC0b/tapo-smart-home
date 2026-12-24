@@ -1,6 +1,6 @@
 [project]
 name = "tapo-smart-home"
-version = "2.0.0"
+version = "2.1.0"
 description = "Self-hosted web dashboard and automation for TP-Link Tapo / Kasa smart-home devices"
 readme = "README.md"
 license = { file = "LICENSE" }
