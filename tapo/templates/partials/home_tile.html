@@ -1,53 +1,52 @@
 {#
-  Body of one home-grid tile; `tile` comes from the page's x-for.
+  Body of one home-grid tile; `tile` comes from the page's x-for. With `flow` the tiles
+  are laid out in rows (phones, tablets) and have no fixed height.
   Import with context: {% from "partials/home_tile.html" import home_tile with context %}
 #}
 {% from "partials/cards.html" import device_card, group_card with context %}
 {% from "partials/widget_tile.html" import widget_tile with context %}
 
-{% macro _sensor(mobile) %}
-<div class="card card-hover overflow-hidden {{ '' if mobile else 'h-full' }}" :class="tile.device.excluded === 1 ? 'opacity-60' : ''">
+{# One state of a binary sensor: icon and text; unknown is shown as unknown, not as "closed". #}
+{% macro _binary(kind, value, on_cls, on_icon, on_key, off_icon, off_key) %}
+<template x-if="tile.device.kind === '{{ kind }}'">
+  <div class="mt-1 flex items-center gap-2">
+    <span class="inline-flex" x-html="iconSvg({{ value }} ? '{{ on_icon }}' : '{{ off_icon }}', 28)"
+          :class="{{ value }} == null || !tile.device.online ? 'text-slate-400' : ({{ value }} ? '{{ on_cls }}' : '{{ 'text-slate-400' if kind == 'motion' else 'text-emerald-500' }}')"></span>
+    <div class="text-lg font-bold" :class="tile.device.online ? '' : 'text-slate-400 dark:text-slate-500'"
+         x-text="{{ value }} == null ? '—' : ({{ value }} ? t('{{ on_key }}') : t('{{ off_key }}'))"></div>
+  </div>
+</template>
+{% endmacro %}
+
+{% macro _sensor() %}
+<div class="card card-hover h-full overflow-hidden p-3">
   <div class="flex min-w-0 items-center justify-between gap-1">
     <span class="truncate text-sm font-semibold" x-text="nameOf(tile.device)"></span>
-    <span :class="tile.device.online ? 'badge-on' : 'badge-err'" x-text="tile.device.online ? '●' : '○'"></span>
+    <span class="shrink-0" :class="tile.device.online ? 'badge-on' : 'badge-err'" x-text="tile.device.online ? '●' : t('common.offline')"
+          :title="tile.device.online ? t('common.online') : t('common.offline')"></span>
   </div>
   <template x-if="tile.device.kind === 'sensor'">
-    <div>
-      <div class="mt-1 text-3xl leading-tight font-bold tabular-nums">
-        <span x-text="tile.device.temperature ?? '—'"></span><span class="ml-0.5 text-base font-normal text-slate-500">°C</span>
-      </div>
-      <div x-show="tile.device.humidity != null" class="text-xs text-slate-500" x-text="t('home.sensor.humidity') + ' ' + tile.device.humidity + '%'"></div>
+    <div class="mt-1 text-3xl leading-tight font-bold tabular-nums" :class="tile.device.online ? '' : 'text-slate-400 dark:text-slate-500'">
+      <span x-text="fmtNum(tile.device.temperature, 1)"></span><span class="ml-0.5 text-base font-normal text-slate-500">°C</span>
     </div>
   </template>
-  <template x-if="tile.device.kind === 'motion'">
-    <div class="mt-1 flex items-center gap-2">
-      <span class="inline-flex" :class="tile.device.motion === 1 ? 'text-rose-500' : 'text-slate-400'"
-            x-html="iconSvg(tile.device.motion === 1 ? 'alert' : 'eye', 28)"></span>
-      <div class="text-lg font-bold" x-text="tile.device.motion === 1 ? t('home.sensor.motion') : t('home.sensor.calm')"></div>
-    </div>
-  </template>
-  <template x-if="tile.device.kind === 'contact'">
-    <div class="mt-1 flex items-center gap-2">
-      <span class="inline-flex" :class="tile.device.state ? 'text-amber-500' : 'text-emerald-500'"
-            x-html="iconSvg(tile.device.state ? 'door' : 'lock', 28)"></span>
-      <div class="text-lg font-bold" x-text="tile.device.state ? t('home.sensor.open') : t('home.sensor.closed')"></div>
-    </div>
-  </template>
-  <template x-if="tile.device.kind === 'leak'">
-    <div class="mt-1 flex items-center gap-2">
-      <span class="inline-flex" :class="tile.device.state ? 'text-rose-500' : 'text-emerald-500'"
-            x-html="iconSvg(tile.device.state ? 'water' : 'check', 28)"></span>
-      <div class="text-lg font-bold" x-text="tile.device.state ? t('home.sensor.leak') : t('home.sensor.dry')"></div>
-    </div>
-  </template>
-  <div x-show="tile.device.battery != null" class="text-xs text-slate-500" :class="tile.device.kind === 'sensor' ? '' : 'mt-1'"
-       x-text="t('home.sensor.battery') + ' ' + tile.device.battery + '%'"></div>
+  {{ _binary('motion', 'tile.device.motion', 'text-rose-500', 'alert', 'home.sensor.motion', 'eye', 'home.sensor.calm') }}
+  {{ _binary('contact', 'tile.device.state', 'text-amber-500', 'door', 'home.sensor.open', 'lock', 'home.sensor.closed') }}
+  {{ _binary('leak', 'tile.device.state', 'text-rose-500', 'water', 'home.sensor.leak', 'check', 'home.sensor.dry') }}
+  {# An offline sensor keeps its last value; say how old it is instead of details that no longer hold. #}
+  <div x-show="!tile.device.online" class="text-xs text-rose-600 dark:text-rose-400"
+       x-text="tile.device.last_seen_at ? t('device_card.last_seen', { ago: fmtAgo(tile.device.last_seen_at) }) : t('device_card.never_seen')"></div>
+  <div x-show="tile.device.online && tile.device.humidity != null" class="text-xs text-slate-500"
+       x-text="t('home.sensor.humidity') + ' ' + fmtNum(tile.device.humidity, 0) + ' %'"></div>
+  <div x-show="tile.device.online && tile.device.battery != null" class="text-xs"
+       :class="tile.device.battery <= 20 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-500'"
+       x-text="t('home.sensor.battery') + ' ' + tile.device.battery + ' %'"></div>
 </div>
 {% endmacro %}
 
-{% macro home_tile(mobile=False) %}
+{% macro home_tile(flow=False) %}
 <template x-if="tile.type === 'device' && tile.device && isSensor(tile.device)">
-  {{ _sensor(mobile) }}
+  {{ _sensor() }}
 </template>
 <template x-if="tile.type === 'device' && tile.device && !isSensor(tile.device)">
   {{ device_card('tile.device') }}
@@ -56,19 +55,23 @@
   {{ group_card('groupOf(tile)', 'data.devices', 'groupState(tile)', 'renderAs(tile)') }}
 </template>
 <template x-if="tile.type === 'widget' && tile.widget && tile.widget.kind === 'group' && !isCardGroup(tile)">
-  <button type="button" :disabled="groupBusy(gid(tile))" :aria-busy="groupBusy(gid(tile))"
-          {% if mobile %}
-          class="card card-click relative min-h-[120px] w-full p-0 text-left" @click="toggleGroup(gid(tile))"
-          {% else %}
-          class="card relative h-full w-full overflow-hidden p-0 text-left" :class="editMode ? '' : 'card-click'"
-          @click="if (!editMode) toggleGroup(gid(tile))"
-          {% endif %}>
-    {{ widget_tile('tile.widget', 'data.devices', 'null', 'groupState(tile)', 'groupOf(tile) ? groupOf(tile).config : null') }}
+  <button type="button" :disabled="groupBusy(gid(tile)) || !groupOf(tile) || groupLocked(tile)" :aria-busy="groupBusy(gid(tile))"
+          :title="groupLocked(tile) ? t('group_card.locked_hint') : ''"
+          class="card relative h-full w-full p-1 text-left {{ 'min-h-[120px]' if flow else 'overflow-hidden' }}"
+          :class="editMode || !groupOf(tile) || groupLocked(tile) ? '' : 'card-click'" @click="if (!editMode) toggleGroup(gid(tile))">
+    {{ widget_tile('tile.widget', 'data.devices', 'null', 'groupState(tile)', 'groupOf(tile)') }}
     <span x-show="groupBusy(gid(tile))" class="busy-overlay" x-html="spinnerSvg(22)"></span>
   </button>
 </template>
-<template x-if="tile.type === 'widget' && tile.widget && tile.widget.kind !== 'group'">
-  <div class="card card-hover p-0 {{ '' if mobile else 'h-full overflow-hidden' }}"{% if mobile %} :class="tile.widget.kind === 'chart' ? 'h-72 overflow-hidden' : 'min-h-[120px]'"{% endif %}>
+{# Separators are not cards: a spacer is just room, a line just a line. #}
+<template x-if="tile.type === 'widget' && tile.widget && isSeparator(tile.widget)">
+  <div class="{{ '' if flow else 'h-full overflow-hidden' }}"{% if flow %} :class="editMode ? 'min-h-10' : ''"{% endif %}>
+    {{ widget_tile('tile.widget', 'data.devices') }}
+  </div>
+</template>
+<template x-if="tile.type === 'widget' && tile.widget && tile.widget.kind !== 'group' && !isSeparator(tile.widget)">
+  <div class="card card-hover {{ '' if flow else 'h-full overflow-hidden' }}"
+       :class="tile.widget.kind === 'chart' ? 'p-0{{ ' h-72 overflow-hidden' if flow }}' : 'p-1{{ ' h-full min-h-[120px]' if flow }}'">
     {{ widget_tile('tile.widget', 'data.devices', 'httpData[tile.widget.id]') }}
   </div>
 </template>

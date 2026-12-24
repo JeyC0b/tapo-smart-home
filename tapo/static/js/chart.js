@@ -78,7 +78,7 @@
     const end = Math.ceil(hi / step - 1e-9) * step;
     const ticks = [];
     for (let v = start; v <= end + step / 2; v += step) ticks.push(Math.abs(v) < step / 1e6 ? 0 : v);
-    const decimals = Math.max(0, Math.min(3, -Math.floor(Math.log10(step) + 1e-9)));
+    const decimals = Math.max(0, Math.min(6, -Math.floor(Math.log10(step) + 1e-9)));
     return { lo: start, hi: end, ticks, decimals };
   }
 
@@ -236,8 +236,10 @@
             clearTimeout(debounce);
             debounce = setTimeout(() => this.load(), preview ? 400 : 0);
           });
-          timer = setInterval(() => { if (this.atNow && !document.hidden) this.load(true); }, REFRESH_MS);
-          onVisible = () => { if (!document.hidden && this.atNow && this.data && Date.now() - this.data.now > REFRESH_MS) this.load(true); };
+          // As often as the picture can change: a yearly chart has one point per day.
+          const stale = () => !this.data || Date.now() - this.data.now > Math.max(REFRESH_MS, this.data.bucket * 250) - 1000;
+          timer = setInterval(() => { if (this.atNow && !document.hidden && stale()) this.load(true); }, REFRESH_MS);
+          onVisible = () => { if (!document.hidden && this.atNow && this.data && stale()) this.load(true); };
           document.addEventListener('visibilitychange', onVisible);
         },
         destroy() {
@@ -274,7 +276,7 @@
           this.load();
         },
         prev() {
-          const end = this.data ? this.data.to : Date.now();
+          const end = this.endMs ?? (this.data ? this.data.to : Date.now());
           this.endMs = end - SPAN[this.range];
           this.load();
         },
@@ -297,6 +299,9 @@
           if (!c || !s) return null;
           return s.key == null || s.key === keyOf(c) ? c : null;
         },
+        /** Nothing new is being recorded for any series of this chart: the page says why it stays empty. */
+        get notRecording() { return this.series.length > 0 && this.series.every(s => s.missing || s.recording === false); },
+        get allMissing() { return this.series.length > 0 && this.series.every(s => s.missing); },
         colorOf(i) {
           const c = this.specFor(i);
           if (c && COLOR_RE.test(c.color || '')) return c.color;
@@ -316,6 +321,7 @@
           return fmtNum(v, s.decimals ?? 1) + (s.unit ? ` ${s.unit}` : '');
         },
         fmtWhen(tm) {
+          if (this.data && this.data.bucket >= 86400) return fmt(DM, tm);  // a whole day: no invented time
           return this.data && SPAN[this.range] <= 2 * DAY && sameDay(tm, this.data.to) ? fmt(HM, tm) : fmt(DMHM, tm);
         },
 
@@ -329,14 +335,19 @@
               if (!max || p[3] > max[1]) max = [p[0], p[3]];
             }
             let lastText = '';
+            // The newest value is the current one only while new ones keep coming.
+            const usual = maxGapOf(s.points, 0);  // three times the usual spacing of its points
+            const old = !!s.last && this.data.now - s.last[0] > Math.max(HOUR / 2, Math.min(3 * HOUR, usual));
             if (this.atNow && s.last) {
               lastText = s.metric === 'state' ? (s.last[1] >= 50 ? t('common.on') : t('common.off')) : this.fmtValue(s.last[1], s);
+              if (old) lastText = t('chart.last_from', { value: lastText, ts: fmtWhen(s.last[0]) });
             }
             const minMax = s.metric !== 'state';
             return {
               color: this.colorOf(i),
               label: this.labelOf(i),
               lastText,
+              old,
               lastTitle: this.atNow && s.last ? `${t('chart.now_value')} · ${fmtDateTime(s.last[0])}` : '',
               minText: minMax && min ? `↓ ${this.fmtValue(min[1], s)} ${this.fmtWhen(min[0])}` : '',
               maxText: minMax && max ? `↑ ${this.fmtValue(max[1], s)} ${this.fmtWhen(max[0])}` : '',
@@ -353,16 +364,21 @@
           const { from, to } = this.data;
           const bucketMs = this.data.bucket * 1000;
           const showBand = this.cfg.show_band !== false && this.data.bucket >= 1800;
+          // Every unit has a scale of its own; the first two are labelled, a third one shows its values
+          // in the legend and the tooltip.
           const units = [];
           const items = this.series.map((s, i) => {
-            if (s.points.length && !units.includes(s.unit) && units.length < 2) units.push(s.unit);
+            if (s.points.length && !units.includes(s.unit)) units.push(s.unit);
             return { s, i, color: this.colorOf(i), maxGap: maxGapOf(s.points, bucketMs) };
           });
           for (const it of items) it.axis = Math.max(0, units.indexOf(it.s.unit));
+          // The limits from the settings belong to the unit of the first series, whether it has data here or not.
+          const first = this.series.find(s => !s.missing);
+          const limited = first ? units.indexOf(first.unit) : -1;
           const yMin = typeof this.cfg.y_min === 'number' ? this.cfg.y_min : null;
           const yMax = typeof this.cfg.y_max === 'number' ? this.cfg.y_max : null;
           const tickCount = Math.max(2, Math.min(6, Math.floor((H - 24) / 28)));
-          const axes = [0, 1].slice(0, Math.max(1, units.length)).map(a => {
+          const axes = Array.from({ length: Math.max(1, units.length) }, (_, a) => {
             let lo = Infinity;
             let hi = -Infinity;
             for (const it of items) {
@@ -372,11 +388,11 @@
                 hi = Math.max(hi, showBand ? p[3] : p[1]);
               }
             }
-            if (a === 0 && yMin !== null) lo = Math.min(lo, yMin);
-            if (a === 0 && yMax !== null) hi = Math.max(hi, yMax);
+            if (a === limited && yMin !== null) lo = Math.min(lo, yMin);
+            if (a === limited && yMax !== null) hi = Math.max(hi, yMax);
             const ax = yAxis(lo, hi, tickCount);
-            if (a === 0 && yMin !== null) ax.lo = yMin;
-            if (a === 0 && yMax !== null && yMax > ax.lo) ax.hi = yMax;
+            if (a === limited && yMin !== null && yMin < ax.hi) ax.lo = yMin;
+            if (a === limited && yMax !== null && yMax > ax.lo) ax.hi = yMax;
             ax.ticks = ax.ticks.filter(v => v >= ax.lo - 1e-9 && v <= ax.hi + 1e-9);
             ax.labels = ax.ticks.map(v => fmtNum(v, ax.decimals));
             // With two units, the top label of each axis names its unit (°C on one side, % on the other).
@@ -409,7 +425,7 @@
             }
           }
           // Horizontal grid and y labels.
-          axes.forEach((ax, a) => {
+          axes.slice(0, 2).forEach((ax, a) => {
             ax.ticks.forEach((v, k) => {
               const y = f1(sy(v, a));
               if (a === 0) parts.push(`<line x1="${padL}" x2="${f1(padL + pw)}" y1="${y}" y2="${y}" class="stroke-slate-400/20" stroke-width="1"/>`);
@@ -476,7 +492,7 @@
             const k = nearest(it.s.points, anchor);
             if (k < 0) continue;
             const p = it.s.points[k];
-            if (Math.abs(p[0] - anchor) > L.bucketMs / 2) continue;
+            if (Math.abs(p[0] - anchor) > it.maxGap / 2) continue;  // its line has a gap here
             const d = it.s.decimals ?? 1;
             rows.push({
               color: it.color,
@@ -500,6 +516,7 @@
         },
         get tooltipStyle() {
           if (!this.hover) return '';
+          if (this.width < 480) return this.hover.flip ? 'left: 0;' : 'right: 0;';
           return this.hover.flip
             ? `right: ${Math.round(this.width - this.hover.x + 10)}px;`
             : `left: ${Math.round(this.hover.x + 10)}px;`;

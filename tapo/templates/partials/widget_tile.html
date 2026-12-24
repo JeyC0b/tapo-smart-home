@@ -11,7 +11,7 @@
     devices       device rows (for device / sensor widgets)
     http          {value, cached_at, error} from /api/widgets/{id}/value (http widgets)
     group_state   {on, total, any_on, all_on}; missing → "— Group —" placeholder (group widgets)
-    group_config  app_device_groups.config ({render_as, overlay_icon}) or null (group widgets)
+    group         the group {name, config: {render_as, overlay_icon}} or null (group widgets)
     chart_preview 'true' in the widget editor: a chart draws its unsaved config (partials/chart.html)
 
   The tile is pure presentation: it adds one nested Alpine scope with a single reactive getter,
@@ -19,8 +19,8 @@
   every change of its inputs. It fills its parent: give the parent a height.
 #}
 {% from "partials/chart.html" import chart_body %}
-{% macro widget_tile(w, devices, http='null', group_state='null', group_config='null', chart_preview='false') %}
-<div x-data="{ get wv() { return WidgetTile.view({{ w }}, {{ devices }}, {{ http }}, {{ group_state }}, {{ group_config }}) } }"
+{% macro widget_tile(w, devices, http='null', group_state='null', group='null', chart_preview='false') %}
+<div x-data="{ get wv() { return WidgetTile.view({{ w }}, {{ devices }}, {{ http }}, {{ group_state }}, {{ group }}) } }"
      class="flex h-full w-full flex-col gap-1 overflow-hidden p-2 text-slate-900 dark:text-slate-100"
      :class="wv.hItems">
   <div x-show="wv.showTitle" class="w-full truncate" :class="wv.titleCls" x-text="wv.title"></div>
@@ -35,13 +35,12 @@
     <div class="flex w-full flex-1 flex-col" :class="wv.vAlign + ' ' + wv.hItems">
       <div class="flex items-center gap-2 tabular-nums" :class="wv.mainCls">
         <span x-show="wv.stateDisplay !== 'text'" class="flex shrink-0"
-              x-html="iconSvg(wv.dev?.on ? 'bolt' : 'power', wv.iconPx, wv.dev?.on ? 'text-emerald-500' : 'text-slate-400')"></span>
-        <span x-show="wv.stateDisplay !== 'icon'"
-              :class="wv.dev?.on ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'"
-              x-text="wv.dev?.on ? t('widget_tile.on') : t('widget_tile.off')"></span>
+              x-html="iconSvg(wv.dev?.icon, wv.iconPx, wv.dev?.iconCls)"></span>
+        <span x-show="wv.stateDisplay !== 'icon'" :class="wv.dev?.textCls" x-text="wv.dev?.text"></span>
+        <span x-show="wv.dev?.offline" class="badge-err" x-text="t('common.offline')"></span>
       </div>
       <div class="mt-1 w-full truncate text-sm text-slate-700 dark:text-slate-200" :class="wv.hTxt" x-text="wv.dev?.name"></div>
-      <div x-show="wv.showMeta && wv.dev?.meta" class="w-full truncate text-xs text-slate-500" :class="wv.hTxt" x-text="wv.dev?.meta"></div>
+      <div x-show="(wv.showMeta || wv.dev?.offline) && wv.dev?.meta" class="w-full truncate text-xs text-slate-500" :class="wv.hTxt" x-text="wv.dev?.meta"></div>
     </div>
   </template>
 
@@ -71,9 +70,9 @@
   <template x-if="wv.kind === 'sensor' && wv.dev">
     <div class="flex w-full min-w-0 flex-1 flex-col" :class="wv.vAlign + ' ' + wv.hItems">
       <div class="w-full truncate text-base font-semibold text-slate-800 dark:text-slate-100" :class="wv.hTxt" x-text="wv.dev?.name"></div>
-      <div x-show="wv.sensor?.value != null" class="leading-tight tabular-nums" :class="wv.mainCls"><span x-text="wv.sensor?.value"></span><span class="ml-0.5 text-base font-normal text-slate-500" x-text="wv.sensor?.unit"></span></div>
+      <div x-show="wv.sensor?.value != null" class="leading-tight tabular-nums" :class="wv.dev?.offline ? wv.mainSize + ' ' + wv.mainWeight + ' text-slate-400 dark:text-slate-500' : wv.mainCls"><span x-text="wv.sensor?.value"></span><span class="ml-0.5 text-base font-normal text-slate-500" x-text="wv.sensor?.unit"></span></div>
       <div x-show="wv.sensor?.value == null" class="text-slate-400" :class="wv.mainSize">—</div>
-      <div x-show="wv.showMeta" class="w-full truncate text-xs text-slate-500" :class="wv.hTxt" x-text="wv.sensor?.meta"></div>
+      <div x-show="wv.showMeta || wv.dev?.offline" class="w-full truncate text-xs" :class="wv.hTxt + (wv.dev?.offline ? ' text-rose-600 dark:text-rose-400' : ' text-slate-500')" x-text="(wv.dev?.offline ? t('common.offline') + ' · ' : '') + (wv.sensor?.meta || '')"></div>
     </div>
   </template>
 
@@ -81,7 +80,7 @@
   <template x-if="wv.kind === 'http'">
     <div class="flex w-full flex-1 flex-col" :class="wv.vAlign + ' ' + wv.hItems">
       <div x-show="wv.http?.nameShown" class="w-full truncate text-base font-semibold text-slate-800 dark:text-slate-100" :class="wv.hTxt" x-text="wv.title"></div>
-      <div class="w-full truncate leading-tight tabular-nums" :class="wv.mainCls + ' ' + wv.hTxt"><span x-show="wv.http?.prefix" :class="wv.http?.preCls" x-text="wv.http?.prefix"></span> <span x-text="wv.http?.main"></span> <span x-show="wv.http?.suffix" class="ml-0.5" :class="wv.http?.sufCls" x-text="wv.http?.suffix"></span></div>
+      <div class="w-full truncate leading-tight tabular-nums" :class="wv.mainCls + ' ' + wv.hTxt"><span x-show="wv.http?.prefix" :class="wv.http?.preCls" x-text="wv.http?.prefix"></span> <span x-text="wv.http?.main" :class="wv.http?.stale ? 'text-slate-400 dark:text-slate-500' : ''"></span> <span x-show="wv.http?.suffix" class="ml-0.5" :class="wv.http?.sufCls" x-text="wv.http?.suffix"></span></div>
       <div x-show="wv.http?.error" class="w-full truncate text-[11px] text-rose-500" :class="wv.hTxt" :title="wv.http?.error || null" x-text="wv.http?.errorText"></div>
       <div x-show="wv.http?.refreshed" class="w-full truncate text-[11px] text-slate-500" :class="wv.hTxt" x-text="wv.http?.refreshed"></div>
     </div>

@@ -17,23 +17,23 @@
 {% endmacro %}
 
 {% block content %}
-<div x-data="homePage" x-cloak class="space-y-3" @changed="refresh()"
-     @pointermove.window="onPointerMove($event)" @pointerup.window="onPointerUp()" @pointercancel.window="onPointerUp()"
+<div x-data="homePage" x-cloak class="space-y-3" @changed="$event.detail.wait(refresh())"
+     @pointermove.window="onPointerMove($event)" @pointerup.window="onPointerUp()" @pointercancel.window="onPointerCancel()"
      @keydown.escape.window="pickerOpen = null">
   <div class="flex flex-wrap items-center justify-between gap-2">
     <h1 class="text-2xl font-bold">{{ t('home.title') }}</h1>
     <div class="flex flex-wrap gap-2">
       {% if is_admin %}
       <button type="button" class="btn-ghost text-sm" @click="pickerOpen = 'device'">
-        {{ icon('plus', 14) }}<span class="hidden sm:inline">{{ t('home.add_prefix') }}</span>{{ t('home.add_device') }}
+        {{ icon('plus', 14) }}<span><span class="hidden sm:inline">{{ t('home.add_prefix') }}</span>{{ t('home.add_device') }}</span>
       </button>
       <button type="button" class="btn-ghost text-sm" @click="pickerOpen = 'group'">
-        {{ icon('plus', 14) }}<span class="hidden sm:inline">{{ t('home.add_prefix') }}</span>{{ t('home.add_group') }}
+        {{ icon('plus', 14) }}<span><span class="hidden sm:inline">{{ t('home.add_prefix') }}</span>{{ t('home.add_group') }}</span>
       </button>
       <button type="button" class="btn-ghost text-sm" @click="pickerOpen = 'widget'">
-        {{ icon('plus', 14) }}<span class="hidden sm:inline">{{ t('home.add_prefix') }}</span>{{ t('home.add_widget') }}
+        {{ icon('plus', 14) }}<span><span class="hidden sm:inline">{{ t('home.add_prefix') }}</span>{{ t('home.add_widget') }}</span>
       </button>
-      <button type="button" class="btn-ghost text-sm" @click="editMode = !editMode">
+      <button type="button" class="btn-ghost text-sm" @click="toggleEdit()">
         <span x-show="editMode" class="inline-flex items-center gap-2">{{ icon('check', 14) }}{{ t('home.done') }}</span>
         <span x-show="!editMode" class="inline-flex items-center gap-2">{{ icon('edit', 14) }}{{ t('home.rearrange') }}</span>
       </button>
@@ -45,27 +45,33 @@
   </div>
 
   <div x-show="tiles.length === 0" class="card text-center text-slate-500">
-    {{ t('home.empty') }}{% if is_admin %} {{ t('home.empty_hint_admin') }}{% endif %}
+    {{ t('home.empty') }}
+    {% if is_admin %}
+    <span x-show="data.devices.length > 0">{{ t('home.empty_hint_admin') }}</span>
+    <span x-show="data.devices.length === 0">{{ t('home.no_devices_hint') }} <a href="/devices" class="underline">{{ t('home.no_devices_link') }}</a>.</span>
+    {% endif %}
   </div>
 
   <p x-show="editMode" class="rounded-md border border-amber-300 bg-amber-50 p-2 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
-    <span x-show="!isMobile">{{ icon('info', 12, 'inline') }} {{ t('home.edit_hint_desktop') }}</span>
-    <span x-show="isMobile">{{ t('home.edit_hint_mobile') }}</span>
+    <span x-show="!flow">{{ icon('info', 12, 'inline') }} {{ t('home.edit_hint_desktop') }}</span>
+    <span x-show="flow">{{ t('home.edit_hint_mobile') }}</span>
   </p>
 
-  <!-- Desktop: 12-column grid -->
-  <template x-if="!isMobile">
+  <!-- Wide screens: the 12-column grid as arranged -->
+  <template x-if="!flow">
     <div x-init="gridEl = $el" class="relative grid select-none" :style="gridStyle">
       <template x-for="tile in tiles" :key="tileKey(tile)">
-        <div class="relative" :class="editMode ? 'cursor-move rounded-2xl ring-2 ring-brand-400/50' : ''" :style="tileStyle(tile)"
+        <div data-tile class="relative" :class="editMode ? 'cursor-move rounded-2xl ring-2 ring-brand-400/50' : ''" :style="tileStyle(tile)"
              :role="editMode ? 'button' : 'presentation'" :tabindex="editMode ? 0 : null"
              :aria-label="editMode ? t('home.tile.move') : null"
              @pointerdown="onPointerDown($event, tile)" @keydown="editMode && onTileKey($event, tile)">
-          <div class="h-full" :class="editMode ? 'pointer-events-none' : ''">
+          <div class="h-full" :class="editMode ? 'pointer-events-none' : ''" :inert="editMode">
             {{ home_tile(False) }}
           </div>
           <template x-if="editMode">
             <div>
+              <div class="absolute top-1 left-1 z-10 flex h-8 w-8 items-center justify-center rounded-lg bg-brand-500/20 text-brand-700 pointer-fine:hidden dark:text-brand-300"
+                   style="touch-action: none" title="{{ t('home.tile.move') }}" @pointerdown.stop.prevent="onPointerDown($event, tile, true)">{{ icon('menu', 16) }}</div>
               <div class="absolute top-1 right-1 z-10 flex gap-0.5" role="toolbar" aria-label="{{ t('home.tile.controls') }}"
                    @pointerdown.stop>
                 <button type="button" class="btn-ghost p-1!" title="{{ t('home.tile.narrower') }}" aria-label="{{ t('home.tile.narrower') }}"
@@ -80,7 +86,7 @@
                         @click="removeFromHome(tile)">{{ icon('trash', 12) }}</button>
               </div>
               <div class="absolute right-1 bottom-1 z-10 flex h-5 w-5 cursor-nwse-resize items-center justify-center rounded-sm bg-brand-500/20 text-brand-700 hover:bg-brand-500/40 dark:text-brand-300"
-                   role="button" tabindex="-1" aria-label="{{ t('home.tile.resize') }}" title="{{ t('home.tile.resize_title') }}"
+                   style="touch-action: none" role="button" tabindex="-1" aria-label="{{ t('home.tile.resize') }}" title="{{ t('home.tile.resize_title') }}"
                    @pointerdown.stop.prevent="onResizePointerDown($event, tile)">{{ icon('grip-resize', 12) }}</div>
             </div>
           </template>
@@ -94,15 +100,15 @@
     </div>
   </template>
 
-  <!-- Mobile: one column, ordered like the desktop layout -->
-  <template x-if="isMobile">
-    <div class="flex flex-col gap-2">
-      <template x-for="tile in mobileTiles" :key="tileKey(tile)">
-        <div class="relative">
-          {{ home_tile(True) }}
+  <!-- Phones and tablets: the same tiles in reading order, small ones side by side -->
+  <template x-if="flow">
+    <div class="grid gap-2" :style="flowGridStyle">
+      <template x-for="(tile, i) in flowTiles" :key="tileKey(tile)">
+        <div class="relative min-w-0" :style="flowStyle(tile, flowTiles[i - 1])">
+          <div class="h-full" :class="editMode ? 'pointer-events-none opacity-60' : ''" :inert="editMode">{{ home_tile(True) }}</div>
           <div x-show="editMode" class="absolute top-1 right-1 z-10 flex gap-0.5">
-            <button type="button" class="btn-danger p-1!" title="{{ t('home.tile.remove') }}" aria-label="{{ t('home.tile.remove') }}"
-                    @click="removeFromHome(tile)">{{ icon('trash', 12) }}</button>
+            <button type="button" class="btn-danger h-10 w-10 p-0!" title="{{ t('home.tile.remove') }}" aria-label="{{ t('home.tile.remove') }}"
+                    @click="removeFromHome(tile)">{{ icon('trash', 16) }}</button>
           </div>
         </div>
       </template>
@@ -121,13 +127,14 @@
       </h2>
 
       <div x-show="pickerOpen === 'device'">
-        <p x-show="availableDevices.length === 0" class="text-sm text-slate-500">{{ t('home.picker.all_devices_on_home') }}</p>
+        <p x-show="availableDevices.length === 0 && data.devices.length > 0" class="text-sm text-slate-500">{{ t('home.picker.all_devices_on_home') }}</p>
+        <p x-show="data.devices.length === 0" class="text-sm text-slate-500">{{ t('home.no_devices_hint') }} <a href="/devices" class="underline">{{ t('home.no_devices_link') }}</a>.</p>
         <div class="grid gap-2 sm:grid-cols-2">
           <template x-for="d in availableDevices" :key="d.id">
             {% call picker_button('addDeviceToHome(d)', '', '') %}
             <div class="min-w-0">
               <div class="truncate text-sm font-medium" x-text="nameOf(d)"></div>
-              <div class="text-[11px] text-slate-500" x-text="(d.room || t('common.unassigned')) + ' · ' + d.kind"></div>
+              <div class="text-[11px] text-slate-500" x-text="(d.room ? d.room + ' · ' : '') + kindLabel(d.kind)"></div>
             </div>
             {% endcall %}
           </template>
@@ -149,7 +156,7 @@
               <div class="min-w-0">
                 <div class="truncate text-sm font-medium" x-text="g.name"></div>
                 <div class="text-[11px] text-slate-500"
-                     x-text="(g.room || t('common.unassigned')) + (g.config && g.config.render_as && g.config.render_as !== 'default' ? ' · ' + t('home.picker.appearance') + ': ' + g.config.render_as : '')"></div>
+                     x-text="[g.room, t('groups.render_' + ((g.config && g.config.render_as) || 'default'))].filter(Boolean).join(' · ')"></div>
               </div>
             </div>
             {% endcall %}
@@ -166,7 +173,7 @@
             {% call picker_button('addWidgetToHome(w)', '', '') %}
             <div class="min-w-0">
               <div class="truncate text-sm font-medium" x-text="w.title || t('widgets.untitled')"></div>
-              <div class="text-[11px] text-slate-500" x-text="w.kind"></div>
+              <div class="text-[11px] text-slate-500" x-text="widgetKindLabel(w.kind)"></div>
             </div>
             {% endcall %}
           </template>

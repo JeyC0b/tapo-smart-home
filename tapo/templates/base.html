@@ -34,16 +34,17 @@
     DRY RUN — changes are not saved and device commands are simulated
   </div>
   {% endif %}
-  <header class="sticky top-0 z-30 border-b border-slate-200 bg-white/80 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-950/80">
+  <header class="sticky top-0 z-40 border-b border-slate-200 bg-slate-50/80 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-950/80">
     <div class="flex items-center justify-between px-4 py-3">
       <a href="/" class="flex items-center gap-2 rounded-xl px-1 text-lg font-bold tracking-tight text-slate-900 transition hover:opacity-80 dark:text-slate-50">
         {{ icon('smarthome', 22, 'text-brand-600 dark:text-brand-500') }} Tapo
       </a>
-      <div class="flex items-center gap-1">
-        <nav class="hidden gap-1 md:flex">
+      <div class="flex min-w-0 items-center gap-1">
+        <nav class="hidden min-w-0 gap-1 overflow-x-auto lg:flex">
           {% for href, key, ic in nav_items %}
-          <a href="{{ href }}"
-             class="flex items-center gap-1.5 rounded-xl px-3 py-2 text-sm font-medium transition {{ 'bg-brand-600 text-white' if path == href else 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800' }}">
+          <a href="{{ href }}"{% if path == href %} aria-current="page"{% endif %}
+
+             class="flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-2 text-sm font-medium transition {{ 'bg-brand-600 text-white' if path == href else 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800' }}">
             {{ icon(ic, 16) }}{{ t(key) }}
           </a>
           {% endfor %}
@@ -69,16 +70,17 @@
     </div>
   </header>
 
-  <main class="flex-1 px-4 py-4 pb-24 text-slate-900 md:pb-6 dark:text-slate-100">
+  <main class="flex-1 px-4 py-4 pb-24 text-slate-900 lg:pb-6 dark:text-slate-100">
     {% block content %}{% endblock %}
   </main>
 
   {% if nav_items %}
-  <nav class="fixed inset-x-0 bottom-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur-sm md:hidden dark:border-slate-800 dark:bg-slate-950/95">
+  <nav class="fixed inset-x-0 bottom-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur-sm lg:hidden dark:border-slate-800 dark:bg-slate-950/95">
     <div class="flex overflow-x-auto">
       {% for href, key, ic in nav_items %}
-      <a href="{{ href }}"
-         class="flex min-w-[68px] shrink-0 flex-col items-center gap-0.5 px-3 py-2 text-[11px] font-medium transition hover:bg-slate-100 active:scale-95 dark:hover:bg-slate-800 {{ 'text-brand-600' if path == href else 'text-slate-500' }}">
+      <a href="{{ href }}"{% if path == href %} aria-current="page"{% endif %}
+
+         class="flex shrink-0 grow basis-[68px] flex-col items-center gap-0.5 px-3 py-2 text-[11px] font-medium transition hover:bg-slate-100 active:scale-95 dark:hover:bg-slate-800 {{ 'text-brand-600' if path == href else 'text-slate-500' }}">
         {{ icon(ic, 20) }}{{ t(key) }}
       </a>
       {% endfor %}
@@ -89,7 +91,7 @@
 </div>
 
 <!-- Toasts -->
-<div class="pointer-events-none fixed inset-x-0 bottom-24 z-[60] flex flex-col items-center gap-2 px-4 md:bottom-6" role="status" aria-live="polite">
+<div class="pointer-events-none fixed inset-x-0 bottom-24 z-[60] flex flex-col items-center gap-2 px-4 lg:bottom-6" role="status" aria-live="polite">
   <template x-for="toast in $store.toasts.items" :key="toast.id">
     <div class="pointer-events-auto flex w-full max-w-md items-start gap-2 rounded-xl border p-3 text-sm shadow-lg"
          :class="{
@@ -108,7 +110,7 @@
 <!-- Login / first-password modal -->
 <div x-show="loginOpen" x-cloak class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
      role="dialog" aria-modal="true" aria-labelledby="login-title"
-     @click.self="loginOpen = false" @keydown.escape.window="loginOpen = false">
+     @click.self="if (pressedHere($el)) closeLogin()" @keydown.escape.window="closeLogin()">
   <form class="w-full max-w-sm space-y-3 rounded-2xl bg-white p-5 shadow-xl dark:bg-slate-900" @submit.prevent="doLogin()">
     <h2 id="login-title" class="flex items-center gap-2 text-lg font-bold">
       {{ icon('lock', 18) }}
@@ -123,7 +125,7 @@
     <div x-show="loginErr" class="rounded-md border border-rose-300 bg-rose-50 p-2 text-sm text-rose-700 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
          x-text="loginErr"></div>
     <div class="flex justify-end gap-2 pt-1">
-      <button type="button" class="btn-ghost" @click="loginOpen = false">{{ t('common.cancel') }}</button>
+      <button type="button" class="btn-ghost" @click="closeLogin()">{{ t('common.cancel') }}</button>
       <button type="submit" class="btn-primary" :disabled="loginBusy">
         <span x-show="loginBusy" x-html="spinnerSvg(14)"></span>
         <span x-show="!loginBusy">{{ icon('check', 14) }}</span>

@@ -1,10 +1,5 @@
 document.addEventListener('alpine:init', () => {
-  const KIND_LABEL = {
-    sensor: 'kind.sensor', motion: 'kind.motion', contact: 'kind.contact', leak: 'kind.leak',
-    switch: 'kind.switch', plug: 'kind.plug', bulb: 'kind.bulb', fan: 'kind.fan', strip: 'kind.strip',
-    hub: 'kind.hub', button: 'kind.button', unknown: 'kind.unknown',
-  };
-  const emptyManual = () => ({ name: '', ip: '', username: '', password: '', kind: 'single' });
+  const emptyManual = () => ({ name: '', ip: '', username: '', password: '' });
 
   Alpine.data('devicesPage', () => ({
     data: pageData(),
@@ -18,7 +13,9 @@ document.addEventListener('alpine:init', () => {
     manual: emptyManual(),
     manualErr: null,
     manualBusy: false,
-    testingHub: null,
+    hubBusy: {},         // connection id → a request is running for it
+    hubEdit: null,       // {id, name, ip, username, password, poll_interval_seconds}
+    hubErr: '',
     search: '',
 
     async refresh() {
@@ -26,13 +23,11 @@ document.addEventListener('alpine:init', () => {
       if (d) this.data = d;
     },
 
-    kindLabel(k) { return KIND_LABEL[k] ? t(KIND_LABEL[k]) : k; },
-
     get filtered() {
       const q = this.search.trim().toLowerCase();
       if (!q) return this.data.devices;
       return this.data.devices.filter(d =>
-        [d.custom_name, d.tapo_alias, d.room, d.hub_name, d.device_id]
+        [d.custom_name, d.tapo_alias, d.room, d.hub_name, d.device_id, d.model, kindLabel(d.kind)]
           .some(v => String(v || '').toLowerCase().includes(q)));
     },
 
@@ -41,20 +36,40 @@ document.addEventListener('alpine:init', () => {
       this.saving = d.id;
       try {
         const r = await api.patch(`/api/devices/${d.id}`, patch);
-        if (!r.ok) toast.error(r.error);
-        await this.refresh();
+        if (!r.ok) { toast.error(r.error); await this.refresh(); return; }
+        // Take over what was stored. Reloading the page data would wipe the field being typed in now.
+        for (const k of Object.keys(patch)) d[k] = r.data[k];
       } finally {
         this.saving = null;
       }
     },
     savePollInterval(d, value) {
       const v = String(value).trim();
-      return this.save(d, { poll_interval_seconds: v === '' ? null : Math.max(30, Number(v) || 30) });
+      return this.save(d, { poll_interval_seconds: v === '' ? null : Number(v) });
+    },
+    /** What else is lost with it, as a sentence for the confirmation. */
+    async usageText(url) {
+      const r = await api.get(url);
+      if (!r.ok || !r.data) return '';
+      const { rules, timers, groups } = r.data;
+      const parts = [];
+      if (rules.length) parts.push(t('devices.used_rules', { names: rules.join(', ') }));
+      if (timers) parts.push(t('devices.used_timers', { n: timers }));
+      if (groups.length) parts.push(t('devices.used_groups', { names: groups.join(', ') }));
+      return parts.length ? `\n\n${t('devices.used_title')}\n• ${parts.join('\n• ')}` : '';
+    },
+    reportDeleted(r) {
+      const { disabled_rules: off = [], deleted_rules: gone = [] } = r.data || {};
+      if (off.length) toast.info(t('devices.rules_switched_off', { names: off.join(', ') }));
+      if (gone.length) toast.info(t('devices.rules_deleted', { names: gone.join(', ') }));
     },
     async removeDevice(d) {
-      if (!confirm(t('devices.delete_confirm', { name: nameOf(d) }))) return;
+      const used = await this.usageText(`/api/devices/${d.id}/usage`);
+      const back = d.online && !d.excluded ? `\n\n${t('devices.delete_comes_back')}` : '';
+      if (!confirm(t('devices.delete_confirm', { name: nameOf(d) }) + used + back)) return;
       const r = await api.del(`/api/devices/${d.id}`);
       if (!r.ok) { toast.error(r.error); return; }
+      this.reportDeleted(r);
       await this.refresh();
     },
     async pollNow() {
@@ -65,6 +80,9 @@ document.addEventListener('alpine:init', () => {
         const r = await api.post('/api/poll');
         if (!r.ok) { toast.error(r.error); return; }
         await this.refresh();
+        const failed = r.data.failed || [];
+        if (failed.length) toast.error(t('devices.poll_failed', { n: failed.length, total: r.data.hubs, names: failed.join(', ') }));
+        else toast.success(t('devices.poll_ok'));
       } finally {
         this.polling = false;
       }
@@ -77,7 +95,7 @@ document.addEventListener('alpine:init', () => {
       this.scanResult = null;
       this.imported = {};
       try {
-        const r = await api.post('/api/discover', { timeout: 8 });
+        const r = await api.post('/api/discover');
         if (!r.ok) { this.scanErr = r.error; return; }
         this.scanResult = r.data;
       } finally {
@@ -90,78 +108,98 @@ document.addEventListener('alpine:init', () => {
       const rec = (r.recovered || []).length;
       return `(${found}${rec ? t('devices.found_count_recovered', { n: rec }) : ''})`;
     },
+    /** Shared by the scan and the manual form. Returns the error text, or null when it was added. */
     async importDevice(body) {
       this.importing = body.ip;
       try {
         const r = await api.post('/api/devices/import', body);
-        if (!r.ok) { toast.error(r.error); return; }
+        if (!r.ok) return r.error;
         this.imported[body.ip] = true;
-        setTimeout(() => this.refresh(), 1200);
+        await this.refresh();
+        return null;
       } finally {
         this.importing = null;
       }
     },
-    addFound(item) {
-      if (!item.ip) { toast.error(t('devices.add_failed_no_ip')); return; }
-      const body = { ip: item.ip, alias: item.tapo_alias || item.model, kind_hint: item.kind === 'hub' ? 'hub' : 'single' };
-      if (item.device_id) body.device_id = item.device_id;
-      return this.importDevice(body);
+    async addFound(item) {
+      const err = await this.importDevice({ ip: item.ip });
+      if (err) toast.error(err);
     },
-    repairIp(item) {
-      if (!item.device_id || !item.ip) return;
+    async repairIp(item) {
       const msg = t('devices.ip_change_confirm', {
-        name: item.tapo_alias || item.device_id, old: item.ip_change.old_ip, new: item.ip,
+        name: item.tapo_alias || item.device_id, old: item.ip_change.old_ip || '—', new: item.ip,
       });
-      if (!confirm(msg)) return;
-      return this.importDevice({ ip: item.ip, device_id: item.device_id, alias: item.tapo_alias || item.model });
+      if (confirm(msg)) await this.addFound(item);
     },
 
     // ------------------------------------------------------------ manual add
     async manualAdd() {
       this.manualErr = null;
-      if (!this.manual.ip.trim()) { this.manualErr = t('devices.ip_required'); return; }
+      const m = this.manual;
+      if (!m.ip.trim()) { this.manualErr = t('devices.ip_required'); return; }
       this.manualBusy = true;
       try {
-        const m = this.manual;
-        const body = { ip: m.ip.trim(), alias: m.name || undefined, kind_hint: m.kind };
-        if (m.username) body.username = m.username;
-        if (m.password) body.password = m.password;
-        const r = await api.post('/api/devices/import', body);
-        if (!r.ok) { this.manualErr = r.error; return; }
+        const body = { ip: m.ip.trim() };
+        for (const k of ['name', 'username', 'password']) if (m[k]) body[k] = m[k];
+        this.manualErr = await this.importDevice(body);
+        if (this.manualErr) return;
         this.manual = emptyManual();
-        await this.refresh();
+        toast.success(t('devices.added_toast'));
       } finally {
         this.manualBusy = false;
       }
     },
 
     // ------------------------------------------------------------ hubs
-    async toggleHub(h) {
-      const r = await api.patch(`/api/hubs/${h.id}`, { enabled: h.enabled ? 0 : 1 });
-      if (!r.ok) toast.error(r.error);
-      await this.refresh();
+    // Requests for several connections can run at the same time: the messages name theirs.
+    async withHub(h, fn) {
+      if (this.hubBusy[h.id]) return;
+      this.hubBusy[h.id] = true;
+      try { await fn(); } finally { this.hubBusy[h.id] = false; }
+    },
+    toggleHub(h) {
+      return this.withHub(h, async () => {
+        const r = await api.patch(`/api/hubs/${h.id}`, { enabled: h.enabled ? 0 : 1 });
+        if (!r.ok) toast.error(`${h.name}: ${r.error}`);
+        await this.refresh();
+      });
     },
     async removeHub(h) {
       const cnt = h.child_count ?? 0;
-      const msg = cnt > 0
-        ? t('devices.hub_delete_with_children', {
-          kind: h.kind === 'hub' ? t('devices.hub_label') : t('devices.device_label'), name: h.name, n: cnt,
-        })
-        : t('devices.hub_delete', { name: h.name });
-      if (!confirm(msg)) return;
-      const r = await api.del(`/api/hubs/${h.id}`);
-      if (!r.ok) { toast.error(r.error); return; }
-      await this.refresh();
+      const used = cnt > 0 ? await this.usageText(`/api/hubs/${h.id}/usage`) : '';
+      const msg = cnt > 0 ? t('devices.hub_delete_with_children', { name: h.name, n: cnt }) : t('devices.hub_delete', { name: h.name });
+      if (!confirm(msg + used)) return;
+      await this.withHub(h, async () => {
+        const r = await api.del(`/api/hubs/${h.id}`);
+        if (!r.ok) { toast.error(`${h.name}: ${r.error}`); return; }
+        this.reportDeleted(r);
+        await this.refresh();
+      });
     },
-    async testHub(h) {
-      this.testingHub = h.id;
-      try {
-        const r = await api.post('/api/discover', { ip: h.ip });
-        if (!r.ok) toast.error(r.error);
-        else toast.success(h.kind === 'hub' ? t('devices.hub_test_ok_hub') : t('devices.hub_test_ok_device'));
-      } finally {
-        this.testingHub = null;
-      }
+    testHub(h) {
+      return this.withHub(h, async () => {
+        const r = await api.post(`/api/hubs/${h.id}/test`);
+        if (!r.ok) toast.error(`${h.name}: ${r.error}`);
+        else toast.success(`${h.name}: ${t('devices.hub_test_ok', { n: r.data.devices })}`);
+        await this.refresh();
+      });
+    },
+    editHub(h) {
+      this.hubErr = '';
+      this.hubEdit = { id: h.id, name: h.name, ip: h.ip, username: h.username, password: '', poll_interval_seconds: h.poll_interval_seconds ?? '' };
+    },
+    saveHub() {
+      const e = this.hubEdit;
+      return this.withHub(e, async () => {
+        this.hubErr = '';
+        const body = { name: e.name, ip: e.ip, username: e.username, poll_interval_seconds: e.poll_interval_seconds };
+        if (e.password) body.password = e.password;
+        const r = await api.patch(`/api/hubs/${e.id}`, body);
+        const open = this.hubEdit === e;  // meanwhile the form of another connection may have been opened
+        if (!r.ok) { if (open) this.hubErr = r.error; else toast.error(`${e.name}: ${r.error}`); return; }
+        if (open) this.hubEdit = null;
+        await this.refresh();
+      });
     },
   }));
 });

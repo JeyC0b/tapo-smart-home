@@ -2,10 +2,11 @@
  * Device and group cards (home page). Each card is a small Alpine component
  * that receives *getter functions* for its data, so it always reads the
  * latest page data after a refresh while keeping its own UI state (open
- * panel, slider values) like the Svelte components did.
+ * panel, slider values).
  *
- * Both dispatch a bubbling `changed` event after a command; the page listens
- * for it and reloads its data.
+ * Both dispatch a bubbling `changed` event after a command; the page reloads its
+ * data and passes the promise to `detail.wait`, so the control stays busy until it
+ * shows the new state.
  */
 (() => {
   'use strict';
@@ -15,6 +16,8 @@
     '#00ffff', '#007fff', '#0000ff', '#7f00ff', '#ff00ff', '#ff007f',
     '#ffffff', '#ffd6a5', '#ffadad',
   ];
+  // A lamp shows a colour, a white temperature or an effect: the newest choice replaces the others.
+  const MODES = ['hsv', 'color_temp', 'effect'];
 
   const validHsv = v => {
     const p = parseHsv(v);
@@ -25,152 +28,169 @@
   const mix = (...parts) =>
     Object.defineProperties({}, Object.assign({}, ...parts.map(p => Object.getOwnPropertyDescriptors(p))));
 
-  /** Shared command plumbing: one busy marker at the control that was clicked. */
-  const commandMixin = () => ({
+  /** What device and group cards share. The card provides `base` (its API URL), `lightCaps`, `countdowns` and `seed()`. */
+  const cardMixin = () => ({
     busyKind: null,
+    queued: null,
     panel: 'none',
     PALETTE,
+    bri: 80,
+    ctemp: 4000,
+    pickerHex: '#ffffff',
+    effect: 'Off',
+    cdMins: 15,
+    cdAction: 'off',
+
     get busy() { return this.busyKind !== null; },
-    togglePanel(p) { this.panel = this.panel === p ? 'none' : p; },
-    async call(url, body, kind) {
-      if (this.busyKind) return;
+    get hasLight() { const c = this.lightCaps; return !!(c.brightness || c.color || c.color_temp); },
+    get ctRange() { return (this.lightCaps.color_temp && this.lightCaps.color_temp.range) || [2500, 6500]; },
+    get effects() { return ((this.lightCaps.light_effect && this.lightCaps.light_effect.list) || []).filter(e => e !== 'Off'); },
+
+    init() { this.seed(); },
+    /** Panels open with the current values; while one is open a refresh never moves its sliders. */
+    togglePanel(p) {
+      if (this.panel !== p) this.seed();
+      this.panel = this.panel === p ? 'none' : p;
+    },
+    seedLight(brightness, colorTemp, hsv, effect) {
+      this.bri = brightness || 80;
+      const [lo, hi] = this.ctRange;
+      // A coloured lamp reports white temperature 0.
+      this.ctemp = colorTemp ? Math.min(hi, Math.max(lo, colorTemp)) : Math.round((lo + hi) / 200) * 100;
+      this.pickerHex = hsv ? hsvToHex(hsv[0], hsv[1], 100) : '#ffffff';
+      this.effect = this.effects.includes(effect) ? effect : 'Off';
+    },
+
+    async call(url, body, kind, method = 'post') {
+      if (this.busyKind) {
+        // The slider went on while its last value is still being sent: the newest one follows.
+        if (kind === 'light' || kind === 'fan') {
+          const merged = { ...(this.queued ? this.queued.body : {}), ...body };
+          const mode = MODES.find(m => m in body);
+          if (mode) for (const m of MODES) if (m !== mode) delete merged[m];
+          this.queued = { url, body: merged, kind };
+        }
+        return null;
+      }
       this.busyKind = kind;
+      let r;
       try {
-        const r = await api.post(url, body);
+        r = await api[method](url, body);
         if (!r.ok) toast.error(r.error);
-        this.$dispatch('changed');
+        else if (r.data && r.data.failed > 0) {
+          toast.error(t('errors.group_partial', { failed: r.data.failed, total: r.data.total, names: (r.data.failed_names || []).join(', ') }));
+        }
+        const waits = [];
+        this.$dispatch('changed', { wait: p => waits.push(p) });
+        await Promise.all(waits);
+        if (!r.ok && !this.queued) this.seed();  // show what is really set
       } finally {
         this.busyKind = null;
       }
+      const next = this.queued;
+      this.queued = null;
+      return next ? this.call(next.url, next.body, next.kind) : r;
     },
+
+    applyLight(p) { return this.call(`${this.base}/light`, p, 'light'); },
+    applyColorFromPicker() {
+      const [h, s] = hexToHsv(this.pickerHex);
+      return this.applyLight({ hsv: [h, s, Number(this.bri)] });  // V = brightness slider
+    },
+    pickColor(col) {
+      this.pickerHex = col;
+      return this.applyColorFromPicker();
+    },
+
+    // ---- countdown
+    countdownShort(c) {
+      const action = c.action === 'toggle' ? t('device_card.act_toggle') : t(`common.${c.action}_short`);
+      return t('device_card.countdown', { action, time: fmtWhen(c.run_at) });
+    },
+    countdownText(c) { return t('device_card.countdown', { action: t(`device_card.act_${c.action}`), time: fmtWhen(c.run_at) }); },
+    async startCountdown(extra) {
+      const mins = Number(this.cdMins);
+      if (!(mins > 0)) { toast.error(t('errors.countdown_minutes')); return; }
+      const r = await this.call(`${this.base}/countdown`, { seconds: mins * 60, action: this.cdAction, ...extra }, 'countdown');
+      if (!r || !r.ok) return;  // the panel stays open
+      toast.success(t('device_card.countdown_set', { action: t(`device_card.act_${r.data.action}`), time: fmtWhen(r.data.run_at) }));
+      this.panel = 'none';
+    },
+    cancelCountdown(c) { return this.call(`${this.base}/countdown?task=${c.id}`, undefined, 'cancel', 'del'); },
   });
 
   document.addEventListener('alpine:init', () => {
-    Alpine.data('deviceCard', getDevice => mix(commandMixin(), {
-      bri: 80,
-      ctemp: 4000,
-      pickerHex: '#ff0000',
-      cdMins: 15,
-      cdAction: 'off',
+    Alpine.data('deviceCard', getDevice => mix(cardMixin(), {
       cdNative: false,
       fanSpeed: 1,
 
       get device() { return getDevice() || {}; },
+      get base() { return `/api/devices/${this.device.id}`; },
       get caps() { return this.device.capabilities || {}; },
+      get lightCaps() { return this.caps; },
+      get countdowns() { return this.device.countdowns || []; },
       get name() { return nameOf(this.device); },
       get isMomentary() { return !!this.device.is_momentary || !!this.caps.is_momentary; },
       // Per-device gate: guests can be locked out of a device in /devices.
       get canControl() { return !!APP.isAdmin || this.device.guest_control !== 0; },
-      get lightCaps() { return this.caps; },
-      get hasLight() { return !!(this.caps.brightness || this.caps.color || this.caps.color_temp); },
-      get ctRange() { return (this.caps.color_temp && this.caps.color_temp.range) || [2500, 6500]; },
-      get effects() { return (this.caps.light_effect && this.caps.light_effect.list) || []; },
 
-      init() {
-        // Seed the controls once; later refreshes must not reset a slider mid-adjustment.
+      seed() {
         const d = this.device;
-        this.bri = d.brightness ?? 80;
-        this.ctemp = d.color_temp ?? 4000;
-        const hsv = validHsv(d.hsv) || [0, 100, 100];
-        this.pickerHex = hsvToHex(hsv[0], hsv[1], hsv[2]);
+        this.seedLight(d.brightness, d.color_temp, validHsv(d.hsv), this.caps.light_effect && this.caps.light_effect.current);
         this.fanSpeed = d.fan_speed ?? 1;
       },
-
-      toggle() {
-        return this.call(`/api/devices/${this.device.id}/state`, { on: !this.device.state }, 'toggle');
-      },
-      applyLight(p) { return this.call(`/api/devices/${this.device.id}/light`, p, 'light'); },
-      applyColorFromPicker() {
-        const [h, s] = hexToHsv(this.pickerHex);
-        return this.applyLight({ hsv: [h, s, Number(this.bri)] });  // V = current brightness
-      },
-      pickColor(col) {
-        this.pickerHex = col;
-        return this.applyColorFromPicker();
-      },
-      async applyCountdown() {
-        await this.call(`/api/devices/${this.device.id}/countdown`, {
-          seconds: Number(this.cdMins) * 60, action: this.cdAction, native: this.cdNative,
-        }, 'countdown');
-        this.panel = 'none';
-      },
-      applyFan() { return this.call(`/api/devices/${this.device.id}/fan`, { speed: Number(this.fanSpeed) }, 'fan'); },
+      toggle() { return this.call(`${this.base}/state`, { on: !this.device.state }, 'toggle'); },
+      applyCountdown() { return this.startCountdown({ native: this.cdNative }); },
+      applyFan() { return this.call(`${this.base}/fan`, { speed: Number(this.fanSpeed) }, 'fan'); },
     }));
 
     /*
      * A device group shown as one device (group config render_as = bulb/plug).
      * Actions fan out to the members through /api/groups/:id/*.
      */
-    Alpine.data('groupCard', (getGroup, getDevices, getState, getAppearance) => mix(commandMixin(), {
-      bri: 80,
-      ctemp: 4000,
-      pickerHex: '#ffffff',
-      cdMins: 15,
-      cdAction: 'off',
-
+    Alpine.data('groupCard', (getGroup, getDevices, getState, getAppearance) => mix(cardMixin(), {
       get group() { return getGroup() || { members: [] }; },
+      get base() { return `/api/groups/${this.group.id}`; },
       get appearance() { return getAppearance() === 'plug' ? 'plug' : 'bulb'; },
       get groupState() { return getState() || null; },
+      get countdowns() { return this.group.countdowns || []; },
       get members() {
         const ids = this.group.members || [];
         return (getDevices() || []).filter(d => ids.includes(d.id));
       },
       get anyOnline() { return this.members.some(m => m.online); },
-      // Guests can control the group only if every member allows guest control.
+      get offlineCount() { return this.members.filter(m => !m.online).length; },
+      // Guests can control the group only if every member allows it (groups_api._members).
       get canControl() { return !!APP.isAdmin || this.members.every(m => m.guest_control !== 0); },
       get isOn() { return !!(this.groupState && this.groupState.any_on); },
-      get capsUnion() {
-        let brightness = false, color = false, color_temp = false, light_effect = null;
+      get lightCaps() {
+        const out = { brightness: false, color: false, color_temp: false, light_effect: null };
         for (const m of this.members) {
           const c = m.capabilities || {};
-          if (c.brightness) brightness = c.brightness;
-          if (c.color) color = c.color;
-          if (c.color_temp) color_temp = c.color_temp;
-          if (c.light_effect) light_effect = c.light_effect;
+          for (const k of Object.keys(out)) if (c[k]) out[k] = c[k];
         }
-        return { brightness, color, color_temp, light_effect };
+        return out;
       },
-      get lightCaps() { return this.capsUnion; },
-      get hasLight() { const c = this.capsUnion; return !!(c.brightness || c.color || c.color_temp); },
-      get ctRange() { return (this.capsUnion.color_temp && this.capsUnion.color_temp.range) || [2500, 6500]; },
-      get effects() { return (this.capsUnion.light_effect && this.capsUnion.light_effect.list) || []; },
       get iconClass() {
         if (!this.isOn) return 'text-slate-500';
         return this.appearance === 'bulb' ? 'text-amber-400' : 'text-emerald-500';
       },
+      get overlay() { return (this.group.config && this.group.config.overlay_icon) || 'layers'; },
 
-      init() {
-        // Seed once from the members' average (see deviceCard.init).
+      seed() {
         const avg = key => {
-          const v = this.members.map(m => m[key]).filter(x => typeof x === 'number');
+          const v = this.members.map(m => m[key]).filter(x => typeof x === 'number' && x > 0);
           return v.length ? Math.round(v.reduce((a, c) => a + c, 0) / v.length) : null;
         };
-        this.bri = avg('brightness') ?? 80;
-        this.ctemp = avg('color_temp') ?? 4000;
-        const m0 = this.members.find(m => validHsv(m.hsv));
-        const hsv = m0 ? validHsv(m0.hsv) : null;
-        this.pickerHex = hsv ? hsvToHex(hsv[0], hsv[1], hsv[2]) : '#ffffff';
+        const coloured = this.members.find(m => validHsv(m.hsv));
+        const running = new Set(this.members.map(m => m.capabilities && m.capabilities.light_effect && m.capabilities.light_effect.current).filter(Boolean));
+        // Lamps that do not know the effect (or did not take it) say "Off"; it must be possible to end it here all the same.
+        this.seedLight(avg('brightness'), avg('color_temp'), coloured ? validHsv(coloured.hsv) : null,
+          [...running].find(e => this.effects.includes(e)));
       },
-
-      toggle() {
-        // If anything is on, turn everything off; otherwise turn everything on.
-        return this.call(`/api/groups/${this.group.id}/toggle`, { on: !this.isOn }, 'toggle');
-      },
-      applyLight(p) { return this.call(`/api/groups/${this.group.id}/light`, p, 'light'); },
-      applyColorFromPicker() {
-        const [h, s] = hexToHsv(this.pickerHex);
-        return this.applyLight({ hsv: [h, s, Number(this.bri)] });
-      },
-      pickColor(col) {
-        this.pickerHex = col;
-        return this.applyColorFromPicker();
-      },
-      async applyCountdown() {
-        await this.call(`/api/groups/${this.group.id}/countdown`, {
-          seconds: Number(this.cdMins) * 60, action: this.cdAction,
-        }, 'countdown');
-        this.panel = 'none';
-      },
+      /** If anything is on, everything goes off; otherwise everything goes on. The server gets what the card shows. */
+      toggle() { return this.call(`${this.base}/toggle`, { on: !this.isOn }, 'toggle'); },
+      applyCountdown() { return this.startCountdown({}); },
     }));
   });
 })();

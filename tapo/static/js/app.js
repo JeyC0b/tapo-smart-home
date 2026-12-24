@@ -87,9 +87,9 @@
       }
       const msg = typeof body.message === 'string' ? body.message : (typeof body.error === 'string' ? body.error : '');
       if (msg) return msg;
-    } else if (raw.trim()) {
-      return raw.trim().slice(0, 300);
     }
+    // No JSON: a proxy answers while the server restarts. Its HTML page helps nobody.
+    if ([502, 503, 504].includes(res.status)) return t('errors.network');
     if (res.status === 401) return t('errors.unauthorized');
     if (res.status === 403) return t('errors.forbidden');
     if (res.status === 404) return t('errors.not_found');
@@ -126,11 +126,36 @@
 
   // ------------------------------------------------------------------ page data
   const pageData = () => readJson('page-data', {});
-  /** Re-fetch the current page's data (like SvelteKit's invalidateAll). */
-  async function reloadPage() {
+  /**
+   * Call `fn` when the page is looked at again after more than `ms` in the background (another tab,
+   * a locked phone, the back button). Returns a function that stops it.
+   */
+  function onReturn(fn, ms = 10000) {
+    let left = Date.now();
+    const visible = () => {
+      if (document.hidden) { left = Date.now(); return; }
+      if (Date.now() - left > ms) fn();
+    };
+    const shown = e => { if (e.persisted) fn(); };
+    document.addEventListener('visibilitychange', visible);
+    window.addEventListener('pageshow', shown);
+    return () => {
+      document.removeEventListener('visibilitychange', visible);
+      window.removeEventListener('pageshow', shown);
+    };
+  }
+  let reloads = 0;
+  let newest = null;
+  /**
+   * Re-fetch the data of the current page. Null when there is nothing to show: it failed (a toast says
+   * so), or a newer reload has been started meanwhile, whose answer is the one that counts.
+   */
+  function reloadPage() { return (newest = fetchPage(++reloads)); }
+  async function fetchPage(mine) {
     const url = new URL(location.href);
     url.searchParams.set('_data', '1');
     const r = await api.get(url.pathname + url.search);
+    if (mine !== reloads) { await newest; return null; }  // the caller waits until the page shows the newest data
     // 401, or a page redirect (expired admin session) that answered with HTML instead of JSON:
     // reload so the server renders the right page for the current session.
     if (r.status === 401 || (r.ok && (r.data === undefined || r.data === null))) { location.reload(); return null; }
@@ -162,9 +187,31 @@
     if (Math.abs(s) < 86400) return rtf.format(-Math.round(s / 3600), 'hour');
     return rtf.format(-Math.round(s / 86400), 'day');
   }
-  function fmtNum(v, digits = 1) {
+  function fmtNum(v, digits = 1, useGrouping = true) {
     if (v == null || v === '' || isNaN(Number(v))) return '—';
-    return Number(v).toLocaleString(locale(), { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    return Number(v).toLocaleString(locale(), { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping });
+  }
+  /** A number as it is typed here ("22,5" in Czech), without padding zeros. */
+  function numText(v) {
+    if (v == null || v === '' || !Number.isFinite(Number(v))) return '';
+    return Number(v).toLocaleString(locale(), { maximumFractionDigits: 6, useGrouping: false });
+  }
+  /** "18:45" today, "24. 12. 18:45" on any other day. */
+  function fmtWhen(v) {
+    const d = new Date(v);
+    if (!v || isNaN(d.getTime())) return '—';
+    if (d.toDateString() === new Date().toDateString()) return fmtTime(v);
+    return d.toLocaleString(locale(), { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+  // Same definition as util.number_from_text on the server: "21,5", "1 234.5" and "-3.4 °C" are
+  // numbers; times, dates and lists are not.
+  const NUMBER_TEXT = /^([+-]?\d[\d\s]*(?:[.,]\d+)?(?:e[+-]?\d+)?)\s*[\p{L}°%]?[^\d:;,\-]{0,10}$/iu;
+  function numberFromText(v) {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+    if (typeof v !== 'string' || v.length > 64) return null;
+    const m = NUMBER_TEXT.exec(v.trim());
+    const n = m ? Number(m[1].replace(/\s/g, '').replace(',', '.')) : NaN;
+    return Number.isFinite(n) ? n : null;
   }
   /** Local value for <input type="datetime-local">. */
   function toLocalInput(v) {
@@ -175,11 +222,17 @@
   }
   const nameOf = d => (d ? (d.custom_name || d.tapo_alias || d.device_id || (d.id != null ? `#${d.id}` : '')) : '');
 
+  /** Devices to pick from: a hidden one only where it is chosen already. */
+  const offered = (devices, ...chosen) => (devices || []).filter(d => !d.excluded || chosen.some(id => Number(id) === d.id));
+
   const KIND_ICON = {
     sensor: 'thermometer', motion: 'motion', contact: 'door', leak: 'water', switch: 'switch', plug: 'plug',
     bulb: 'bulb', fan: 'fan', strip: 'strip', button: 'button', hub: 'hub',
   };
   const kindIcon = kind => KIND_ICON[kind] || 'devices';
+  const labelOr = (key, fallback) => { const s = t(key); return s === key ? fallback : s; };
+  const kindLabel = kind => labelOr(`kind.${kind}`, kind);
+  const widgetKindLabel = kind => labelOr(`widgets.kind_${kind}`, kind);
 
   function hsvToHex(h, s, v) {
     const sat = s / 100, val = v / 100;
@@ -223,6 +276,11 @@
   const daysMaskToList = mask => DAYS.map((_, i) => Boolean(Number(mask) & (1 << i)));
   const listToDaysMask = list => list.reduce((a, b, i) => a | (b ? 1 << i : 0), 0);
 
+  // A dialog closes when its backdrop is clicked, but not when a text selection only ends there.
+  let pressedOn = null;
+  document.addEventListener('mousedown', e => { pressedOn = e.target; }, true);
+  const pressedHere = el => pressedOn === el;
+
   /** Busy-map helper: run `fn` while `obj.busy[key]` is true. */
   async function withBusy(obj, key, fn) {
     if (obj.busy[key]) return undefined;
@@ -232,9 +290,10 @@
 
   // ------------------------------------------------------------------ exports
   Object.assign(window, {
-    APP, t, setLang, iconSvg, spinnerSvg, esc, toast, api, apiError, pageData, reloadPage,
-    fmtDateTime, fmtTime, fmtAgo, fmtNum, toLocalInput, nameOf, kindIcon, hsvToHex, hexToHsv, parseHsv,
-    DAYS, daysMaskToList, listToDaysMask, withBusy,
+    APP, t, labelOr, setLang, iconSvg, spinnerSvg, esc, toast, api, apiError, pageData, reloadPage, onReturn,
+    fmtDateTime, fmtTime, fmtWhen, fmtAgo, fmtNum, numText, numberFromText, toLocalInput, nameOf, offered, kindIcon, kindLabel, widgetKindLabel,
+    hsvToHex, hexToHsv, parseHsv,
+    DAYS, daysMaskToList, listToDaysMask, withBusy, pressedHere,
   });
 
   // ------------------------------------------------------------------ Alpine
@@ -260,6 +319,19 @@
       loginErr: '',
       loginBusy: false,
       get setupMode() { return !this.passwordSet; },
+      init() {
+        // First run: offer to set a password, until somebody closes the dialog in this browser.
+        let dismissed = false;
+        try { dismissed = localStorage.getItem('setup-dismissed') === '1'; } catch { /* storage blocked */ }
+        if (this.setupMode && !dismissed) this.openLogin();
+        // On a phone the bottom menu is wider than the screen: bring the current page into view.
+        for (const a of document.querySelectorAll('nav [aria-current]')) a.scrollIntoView({ block: 'nearest', inline: 'center' });
+      },
+      closeLogin() {
+        if (!this.loginOpen) return;
+        this.loginOpen = false;
+        if (this.setupMode) try { localStorage.setItem('setup-dismissed', '1'); } catch { /* storage blocked */ }
+      },
       openLogin() {
         this.loginErr = '';
         this.loginOpen = true;

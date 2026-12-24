@@ -59,22 +59,45 @@
 
   function deviceMetaParts(d) {
     const parts = [];
-    if (d.temperature != null) parts.push(`${Number(d.temperature).toFixed(1)} °C`);
-    if (d.humidity != null) parts.push(`${Number(d.humidity).toFixed(0)} %`);
-    if (d.energy_w != null) parts.push(`${Number(d.energy_w).toFixed(1)} W`);
-    if (d.battery != null) parts.push(`${t('widget_tile.battery')} ${d.battery}%`);
+    if (d.temperature != null) parts.push(`${fmtNum(d.temperature, 1)} °C`);
+    if (d.humidity != null) parts.push(`${fmtNum(d.humidity, 0)} %`);
+    if (d.energy_w != null) parts.push(`${fmtNum(d.energy_w, 1)} W`);
+    if (d.battery != null) parts.push(`${t('widget_tile.battery')} ${d.battery} %`);
     return parts;
+  }
+
+  // What "on" means depends on the sensor (the same words and colours as its own tile).
+  const BINARY = {
+    motion: { key: 'motion', on: ['alert', 'text-rose-500', 'home.sensor.motion'], off: ['eye', 'text-slate-400', 'home.sensor.calm'] },
+    contact: { key: 'state', on: ['door', 'text-amber-500', 'home.sensor.open'], off: ['lock', 'text-emerald-500', 'home.sensor.closed'] },
+    leak: { key: 'state', on: ['water', 'text-rose-500', 'home.sensor.leak'], off: ['check', 'text-emerald-500', 'home.sensor.dry'] },
+    other: { key: 'state', on: ['bolt', 'text-emerald-500', 'widget_tile.on'], off: ['power', 'text-slate-400', 'widget_tile.off'] },
+  };
+  function deviceView(d) {
+    const b = BINARY[d.kind] || BINARY.other;
+    const value = d[b.key];
+    const [icon, cls, key] = value ? b.on : b.off;
+    const muted = value == null || !d.online;
+    return {
+      icon,
+      iconCls: muted ? 'text-slate-400' : cls,
+      text: value == null ? '—' : t(key),
+      textCls: muted ? 'text-slate-400' : cls === 'text-slate-400' ? 'text-slate-500' : cls,
+      name: deviceName(d),
+      offline: !d.online,
+      meta: d.online ? deviceMetaParts(d).join(' · ')
+        : d.last_seen_at ? t('device_card.last_seen', { ago: fmtAgo(d.last_seen_at) }) : t('device_card.never_seen'),
+    };
   }
 
   /** Main HTTP value: just the number (prefix/suffix are rendered separately). */
   function httpMain(httpValue, cfg) {
     const v = httpValue ? httpValue.value : undefined;
     if (v == null) return '—';
-    const num = typeof v === 'number' ? v : parseFloat(v);
-    if (!isNaN(num) && isFinite(num)) {
-      let dec = Number(cfg.decimals ?? 1);
-      dec = Number.isFinite(dec) ? Math.min(100, Math.max(0, Math.trunc(dec))) : 0;
-      return num.toFixed(dec);
+    const num = numberFromText(v);
+    if (num !== null) {
+      const dec = Number(cfg.decimals ?? 1);
+      return fmtNum(num, Number.isFinite(dec) ? Math.min(6, Math.max(0, Math.trunc(dec))) : 0, false);
     }
     if (typeof v === 'object') return JSON.stringify(v).slice(0, 30);
     return String(v);
@@ -84,18 +107,19 @@
     const primary = String(cfg.primary || 'temperature');
     let value = null;
     let unit = '';
-    if (primary === 'humidity' && d.humidity != null) { value = Number(d.humidity).toFixed(0); unit = '%'; }
-    else if (primary === 'battery' && d.battery != null) { value = String(d.battery); unit = '%'; }
-    else if (d.temperature != null) { value = Number(d.temperature).toFixed(1); unit = '°C'; }
+    if (primary === 'humidity') { value = d.humidity == null ? null : fmtNum(d.humidity, 0); unit = '%'; }
+    else if (primary === 'battery') { value = d.battery == null ? null : String(d.battery); unit = '%'; }
+    else if (d.temperature != null) { value = fmtNum(d.temperature, 1); unit = '°C'; }
     const meta = [];
-    if (primary !== 'humidity' && d.humidity != null) meta.push(`${t('widget_tile.humidity')} ${Number(d.humidity).toFixed(0)} %`);
-    if (primary !== 'battery' && d.battery != null) meta.push(`${t('widget_tile.battery')} ${d.battery}%`);
+    if (primary !== 'temperature' && d.temperature != null) meta.push(`${fmtNum(d.temperature, 1)} °C`);
+    if (primary !== 'humidity' && d.humidity != null) meta.push(`${t('widget_tile.humidity')} ${fmtNum(d.humidity, 0)} %`);
+    if (primary !== 'battery' && d.battery != null) meta.push(`${t('widget_tile.battery')} ${d.battery} %`);
     return { value, unit, meta: meta.join(' · ') };
   }
 
-  function groupView(widget, cfg, gs, gc) {
+  function groupView(widget, cfg, gs, group) {
     const on = !!gs.any_on;
-    const conf = gc && typeof gc === 'object' ? gc : {};
+    const conf = (group && group.config) || {};
     // Appearance: the tile's own render_as overrides the group's (app_device_groups.config).
     const renderAs = String(cfg.render_as || conf.render_as || 'default');
     const deviceLike = renderAs === 'bulb' || renderAs === 'plug';
@@ -114,28 +138,38 @@
       icon,
       iconCls,
       overlay: String(cfg.overlay_icon || conf.overlay_icon || 'layers'),
-      label: widget.title || t('widget_tile.group_label'),
+      label: (group && group.name) || widget.title || t('widget_tile.group_label'),
       count: t('widget_tile.on_count', { on: gs.on, total: gs.total }),
     };
   }
 
+  /** The server stores a short code, optionally with a detail ("http:503"); see net_guard.fetch_error_code. */
+  function httpErrorText(error) {
+    const [, code, detail] = /^(\w+)(?::(.*))?$/.exec(error) || [];
+    const key = `widget_tile.err_${code}`;
+    const text = code ? t(key, { detail }) : key;
+    return text === key ? error : text;
+  }
+
   function httpView(widget, cfg, httpValue) {
     const layout = String(cfg.layout || 'inline');
-    const error = httpValue && httpValue.error ? String(httpValue.error) : '';
+    const error = httpValue && httpValue.error ? httpErrorText(String(httpValue.error)) : '';
     let refreshed = '';
-    if (!error && cfg.show_refresh_time && httpValue && httpValue.cached_at) {
-      const ts = new Date(httpValue.cached_at).toLocaleTimeString(APP.lang === 'cs' ? 'cs-CZ' : 'en-US');
-      refreshed = t('widget_tile.refreshed', { ts });
+    if (httpValue && httpValue.cached_at) {
+      // `cached_at` belongs to the shown value: while the source fails, say from when it is.
+      if (error) refreshed = t('widget_tile.value_from', { ts: fmtWhen(httpValue.cached_at) });
+      else if (cfg.show_refresh_time) refreshed = t('widget_tile.refreshed', { ts: fmtWhen(httpValue.cached_at) });
     }
     return {
-      nameShown: layout === 'sensor' && !!cfg.show_name && !!widget.title,
+      nameShown: layout === 'sensor' && cfg.show_title !== false && !!widget.title,
       prefix: cfg.prefix || '',
       suffix: cfg.suffix || '',
       preCls: `${sz(cfg.prefix_size, 'md')} ${wt(cfg.prefix_weight, 'normal')} ${cl(cfg.prefix_color, 'muted')}`,
       sufCls: `${sz(cfg.suffix_size, 'md')} ${wt(cfg.suffix_weight, 'normal')} ${cl(cfg.suffix_color, 'muted')}`,
       main: httpMain(httpValue, cfg),
       error,
-      errorText: error ? t('widget_tile.error', { msg: error.slice(0, 60) }) : '',
+      errorText: error ? t('widget_tile.error', { msg: error.slice(0, 80) }) : '',
+      stale: !!error,
       refreshed,
     };
   }
@@ -174,9 +208,9 @@
    *   devices     device rows ({id, state, custom_name, tapo_alias, device_id, temperature, humidity, battery, energy_w})
    *   httpValue   {value, cached_at, error} from /api/widgets/{id}/value (http widgets)
    *   groupState  {on, total, any_on, all_on} (group widgets; missing → placeholder)
-   *   groupConfig app_device_groups.config ({render_as, overlay_icon}) or null
+   *   group       {name, config: {render_as, overlay_icon}} or null
    */
-  function view(widget, devices, httpValue, groupState, groupConfig) {
+  function view(widget, devices, httpValue, groupState, group) {
     const w = widget && typeof widget === 'object' ? widget : {};
     const cfg = w.config && typeof w.config === 'object' ? w.config : {};
     const v = {
@@ -208,13 +242,16 @@
     if (w.kind === 'device' || w.kind === 'sensor') {
       const d = findDevice(devices, cfg.device_id);
       if (d) {
-        v.dev = { on: !!d.state, name: deviceName(d), meta: deviceMetaParts(d).join(' · ') };
+        v.dev = deviceView(d);
         if (w.kind === 'sensor') v.sensor = sensorView(d, cfg);
+        if (w.kind === 'sensor' && v.dev.offline) v.sensor.meta = v.dev.meta;
       }
     } else if (w.kind === 'group') {
-      if (groupState) v.grp = groupView(w, cfg, groupState, groupConfig);
+      if (groupState) v.grp = groupView(w, cfg, groupState, group);
+      if (v.grp && v.title === v.grp.label) v.showTitle = false;  // the name is part of the tile
     } else if (w.kind === 'http') {
       v.http = httpView(w, cfg, httpValue);
+      if (v.http.nameShown) v.showTitle = false;
     } else if (w.kind === 'label') {
       if (Array.isArray(cfg.items) && cfg.items.length) {
         v.items = cfg.items.map(labelItemView);
@@ -320,7 +357,7 @@
   window.WidgetTile = {
     SIZE, ALIGN_TXT, ALIGN_ITEMS, VALIGN, WEIGHT, COLOR, ICON_PX,
     sz, alignTxt, alignItems, valign, wt, cl, iconPx,
-    findDevice, deviceMetaParts, httpMain,
+    findDevice, deviceMetaParts, httpMain, httpErrorText,
     view, createHttpLoader,
   };
 })();

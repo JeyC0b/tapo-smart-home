@@ -5,6 +5,7 @@
  */
 document.addEventListener('alpine:init', () => {
   const OP_LABEL = { lt: '<', lte: '≤', gt: '>', gte: '≥', eq: '=', neq: '≠' };
+  const OPS = { lt: (a, b) => a < b, lte: (a, b) => a <= b, gt: (a, b) => a > b, gte: (a, b) => a >= b, eq: (a, b) => a === b, neq: (a, b) => a !== b };
   // Values are i18n keys.
   const ACTION_LABEL = {
     on: 'action.on',
@@ -17,8 +18,8 @@ document.addEventListener('alpine:init', () => {
     set_temp: 'action.set_temp',
     set_effect: 'action.set_effect',
   };
-  // Chain steps may also be a 'wait' (an in-process pause, not persisted across restarts).
-  const ACTION_KIND_LABEL = { ...ACTION_LABEL, wait: 'rules.wait' };
+  // Light settings make sense only for lamps that have them (key of device.capabilities).
+  const NEEDS_CAP = { set_brightness: 'brightness', set_color: 'color', set_temp: 'color_temp', set_effect: 'light_effect' };
   const METRIC_LABEL = {
     temperature: 'metric.temperature',
     humidity: 'metric.humidity',
@@ -31,6 +32,16 @@ document.addEventListener('alpine:init', () => {
   // Metrics where the user picks 0/1 instead of typing a number.
   const BOOL_METRICS = new Set(['state', 'motion']);
   const isBoolMetric = m => !!m && BOOL_METRICS.has(m);
+  // The two states of a binary condition by the kind of its device: [value 1, value 0].
+  const BOOL_TEXT = {
+    motion: ['rules.motion_detected', 'rules.motion_none'],
+    contact: ['devices.contact_open', 'devices.contact_closed'],
+    leak: ['devices.leak_label', 'devices.leak_dry'],
+    other: ['common.on', 'common.off'],
+  };
+  /** Which of the two states a stored binary condition means, whatever operator it uses ("state > 0" is "on"). */
+  const boolOf = c => (OPS[c.operator] && OPS[c.operator](1, Number(c.threshold)) ? 1 : 0);
+  const isNumber = v => v !== '' && v != null && Number.isFinite(Number(v));
 
   const TARGET_KINDS = ['switch', 'plug', 'bulb', 'fan', 'strip'];
   // Devices that can be the source of a condition: sensors expose
@@ -79,7 +90,7 @@ document.addEventListener('alpine:init', () => {
     device_id: '',
     metric: 'temperature',
     operator: 'lt',
-    threshold: 22,
+    threshold: '22',        // as typed: a decimal comma or point
     bool_value: 1,          // for boolean metrics (state/motion)
     http_url: '',
     http_method: 'GET',
@@ -104,6 +115,7 @@ document.addEventListener('alpine:init', () => {
   const byPosition = (a, b) => a.position - b.position;
   /** DB TIME values come as "HH:MM:SS"; the UI works with "HH:MM". */
   const hm = v => (v ? String(v).slice(0, 5) : v);
+  const { httpErrorText } = window.WidgetTile;
   const parseAv = v => {
     if (v == null || v === '') return null;
     if (typeof v === 'string') { try { return JSON.parse(v); } catch { return null; } }
@@ -119,7 +131,9 @@ document.addEventListener('alpine:init', () => {
     if (av.effect != null) fa.av_effect = String(av.effect);
     if (Array.isArray(av.hsv) && av.hsv.length === 3) {
       const [h, s, v] = av.hsv;
-      try { fa.av_color_hex = hsvToHex(Number(h), Number(s), Number(v)); } catch { /* keep the default */ }
+      // Brightness has its own slider; in the picker a dark colour could not be told from another one.
+      fa.av_color_hex = hsvToHex(Number(h), Number(s), 100);
+      fa.av_hsv = [Number(h), Number(s)];
       fa.av_brightness = Number(v);
     }
   }
@@ -136,8 +150,7 @@ document.addEventListener('alpine:init', () => {
     }
     fa.target_device_id = s.target_device_id ?? '';
     if (s.kind === 'on_for' || s.kind === 'off_for') {
-      const sec = Math.max(0, Number(s.duration_seconds || 0));
-      fa.duration_minutes = Math.max(1, Math.round(sec / 60));
+      fa.duration_minutes = Number((Number(s.duration_seconds || 0) / 60).toFixed(4));  // exact to the second
     }
     applyActionValue(fa, s.action_value);
     return fa;
@@ -149,7 +162,9 @@ document.addEventListener('alpine:init', () => {
     switch (a.kind) {
       case 'set_brightness': return { brightness: Number(a.av_brightness) };
       case 'set_color': {
-        const [h, s] = hexToHsv(a.av_color_hex);
+        // An untouched colour keeps its stored numbers (hex → HSV rounds).
+        const kept = a.av_hsv && hsvToHex(a.av_hsv[0], a.av_hsv[1], 100) === a.av_color_hex;
+        const [h, s] = kept ? a.av_hsv : hexToHsv(a.av_color_hex);
         return { hsv: [h, s, Number(a.av_brightness)] };
       }
       case 'set_temp': return { color_temp: Number(a.av_temp) };
@@ -163,13 +178,14 @@ document.addEventListener('alpine:init', () => {
     f: blank(),
     editingId: null,
     busy: false,
+    httpTest: {},          // condition row key → {busy, text, ok}
     depForm: blankDep(),
     METRIC_LABEL,
     isBoolMetric,
     hm,
 
-    get targets() { return (this.data.devices || []).filter(d => TARGET_KINDS.includes(d.kind)); },
-    get condSources() { return (this.data.devices || []).filter(d => COND_SOURCE_KINDS.includes(d.kind)); },
+    get targets() { return offered(this.data.devices).filter(d => TARGET_KINDS.includes(d.kind)); },
+    condSourcesFor(c) { return offered(this.data.devices, c.device_id).filter(d => COND_SOURCE_KINDS.includes(d.kind)); },
 
     async refresh() {
       const d = await reloadPage();
@@ -186,11 +202,46 @@ document.addEventListener('alpine:init', () => {
       const d = this.findDevice(id);
       return d ? (d.custom_name || d.tapo_alias || d.device_id) : `#${id}`;
     },
-    deviceLabel(d) { return `${nameOf(d)} (${d.kind})`; },
+    deviceLabel(d) { return `${nameOf(d)} (${kindLabel(d.kind)})${d.online ? '' : ` — ${t('common.offline')}`}`; },
+    /** Devices a step can control; the stored one stays selectable even if it lacks the function. */
+    targetsFor(a) {
+      const cap = NEEDS_CAP[a.kind];
+      return offered(this.data.devices, a.target_device_id).filter(d => TARGET_KINDS.includes(d.kind)
+        && (!cap || (d.capabilities && d.capabilities[cap]) || d.id === Number(a.target_device_id)));
+    },
+    onActionKindChange(a) {
+      const cap = NEEDS_CAP[a.kind];
+      const d = this.findDevice(a.target_device_id);
+      if (cap && d && !(d.capabilities && d.capabilities[cap])) a.target_device_id = '';
+      this.onTargetChange(a);
+    },
+    /** Another lamp may have another range of white and other effects than the values chosen so far. */
+    onTargetChange(a) {
+      const [lo, hi] = this.tempRange(a);
+      a.av_temp = Math.min(hi, Math.max(lo, Number(a.av_temp) || lo));
+      if (a.target_device_id && a.av_effect && a.av_effect !== 'Off' && !this.effectList(a).includes(a.av_effect)) a.av_effect = '';
+    },
+    tempRange(a) {
+      const ct = this.findDevice(a.target_device_id)?.capabilities?.color_temp;
+      return (ct && ct.range) || [2500, 6500];
+    },
+    boolTexts(c) {
+      const d = this.findDevice(c.device_id);
+      const [on, off] = BOOL_TEXT[c.metric === 'motion' ? 'motion' : d && BOOL_TEXT[d.kind] ? d.kind : 'other'];
+      return [t(on), t(off)];
+    },
+    async testHttp(c) {
+      if (this.httpTest[c._k]?.busy) return;
+      this.httpTest[c._k] = { busy: true, text: '', ok: true };
+      const r = await api.post('/api/widgets/test', { config: { url: c.http_url, method: c.http_method, json_path: c.http_json_path } });
+      const n = r.ok && r.data.ok ? numberFromText(r.data.value) : null;
+      const text = !r.ok ? r.error : !r.data.ok ? httpErrorText(r.data.error) : n === null ? t('rules.http_not_number') : t('rules.http_value', { value: numText(n) });
+      this.httpTest[c._k] = { busy: false, text, ok: n !== null };
+    },
     metricsFor(c) { return metricsForDevice(this.findDevice(c.device_id)); },
     effectList(a) {
       const list = this.findDevice(a.target_device_id)?.capabilities?.light_effect?.list;
-      return Array.isArray(list) ? list : [];
+      return Array.isArray(list) ? list.filter(e => e !== 'Off') : [];
     },
 
     // ---------------------------------------------------------------- editor
@@ -207,18 +258,18 @@ document.addEventListener('alpine:init', () => {
         if (c.source_type === 'http') {
           fc.source_type = 'http';
           fc.metric = 'http_value';
-          fc.threshold = Number(c.threshold);
+          fc.threshold = numText(c.threshold);
           fc.http_url = c.http_url || '';
           fc.http_method = c.http_method || 'GET';
           fc.http_json_path = c.http_json_path || '';
-          fc.http_cache_seconds = Number(c.http_cache_seconds) || 60;
+          fc.http_cache_seconds = c.http_cache_seconds ?? 60;
           return fc;
         }
         const isBool = isBoolMetric(c.metric);
         fc.device_id = c.device_id ?? '';
         fc.metric = c.metric;
-        fc.threshold = isBool ? 0 : Number(c.threshold);
-        fc.bool_value = isBool ? (Number(c.threshold) === 1 ? 1 : 0) : 1;
+        fc.threshold = isBool ? '0' : numText(c.threshold);
+        fc.bool_value = isBool ? boolOf(c) : 1;
         return fc;
       });
 
@@ -240,14 +291,14 @@ document.addEventListener('alpine:init', () => {
         ...b,
         name: r.name,
         enabled: !!r.enabled,
-        trigger_type: r.trigger_type,
+        trigger_type: r.trigger_type === 'time' ? 'time' : 'sensor',
         conditions: conditions.length ? conditions : [blankCond()],
         actions: actions.length ? actions : [blankAction()],
         cooldown_minutes: r.cooldown_minutes ?? 0,
         priority: r.priority ?? 0,
-        use_window: !!(r.start_time && r.end_time),
-        start_time: hm(r.start_time) || '20:00',
-        end_time: hm(r.end_time) || '23:00',
+        use_window: !!(r.start_time || r.end_time || mask !== 127),
+        start_time: r.start_time || r.end_time || mask !== 127 ? hm(r.start_time) || '' : b.start_time,
+        end_time: r.start_time || r.end_time || mask !== 127 ? hm(r.end_time) || '' : b.end_time,
         days,
       };
       this.editingId = r.id;
@@ -258,9 +309,13 @@ document.addEventListener('alpine:init', () => {
     cancelEdit() {
       this.editingId = null;
       this.f = blank();
+      this.foldEditor();
     },
+    /** The empty form is open only while there is no rule; otherwise it would push the list off the screen. */
+    foldEditor() { this.$refs.editor.open = !this.data.rules.length; },
 
     addCond() {
+      if (this.f.conditions.length >= 20) { toast.error(t('errors.rule_too_many_conditions')); return; }
       this.f.conditions = [...this.f.conditions, blankCond()];
     },
     /** A newly picked device that cannot expose the current metric falls back to its first valid one. */
@@ -270,7 +325,7 @@ document.addEventListener('alpine:init', () => {
         c.metric = allowed[0];
         // Reset the value to a sane default when switching domains.
         if (isBoolMetric(c.metric)) c.bool_value = 1;
-        else c.threshold = 0;
+        else c.threshold = '0';
       }
     },
     removeCond(i) {
@@ -282,6 +337,8 @@ document.addEventListener('alpine:init', () => {
       if (j < 0 || j >= this.f.conditions.length) return;
       const arr = [...this.f.conditions];
       [arr[i], arr[j]] = [arr[j], arr[i]];
+      // AND/OR joins two places in the list, it does not travel with a condition.
+      [arr[i].combinator, arr[j].combinator] = [arr[j].combinator, arr[i].combinator];
       this.f.conditions = arr;
     },
 
@@ -311,11 +368,11 @@ document.addEventListener('alpine:init', () => {
             device_id: null,
             metric: 'http_value',
             operator: c.operator,
-            threshold: Number(c.threshold),
+            threshold: numberFromText(c.threshold),
             http_url: String(c.http_url || '').trim(),
             http_method: c.http_method,
             http_json_path: String(c.http_json_path || '').trim() || null,
-            http_cache_seconds: Number(c.http_cache_seconds) || 60,
+            http_cache_seconds: isNumber(c.http_cache_seconds) ? Number(c.http_cache_seconds) : 60,
           };
         }
         const isBool = isBoolMetric(c.metric);
@@ -326,7 +383,7 @@ document.addEventListener('alpine:init', () => {
           device_id: Number(c.device_id),
           metric: c.metric,
           operator: isBool ? 'eq' : c.operator,
-          threshold: isBool ? Number(c.bool_value) : Number(c.threshold),
+          threshold: isBool ? Number(c.bool_value) : numberFromText(c.threshold),
         };
       });
     },
@@ -344,8 +401,17 @@ document.addEventListener('alpine:init', () => {
         } else if (!a.target_device_id) {
           toast.error(t('rules.action_needs_target', { n: i + 1 }));
           return;
+        } else if ((a.kind === 'on_for' || a.kind === 'off_for') && !(Number(a.duration_minutes) > 0)) {
+          toast.error(t('errors.rule_action_duration', { n: i + 1 }));
+          return;
+        } else if (a.kind === 'set_effect' && !a.av_effect) {
+          toast.error(t('errors.rule_action_value', { n: i + 1 }));
+          return;
         }
       }
+      const windowOn = f.use_window || f.trigger_type === 'time';
+      if (windowOn && !f.days.some(Boolean)) { toast.error(t('errors.rule_no_day')); return; }
+      if (f.trigger_type === 'time' && !f.start_time && !f.end_time && f.days.every(Boolean)) { toast.error(t('errors.rule_needs_window')); return; }
 
       let conditions = [];
       if (f.trigger_type !== 'time') {
@@ -359,6 +425,10 @@ document.addEventListener('alpine:init', () => {
             toast.error(t('rules.cond_device_required', { n: i + 1 }));
             return;
           }
+          if ((c.source_type === 'http' || !isBoolMetric(c.metric)) && numberFromText(c.threshold) === null) {
+            toast.error(t('errors.rule_cond_value', { n: i + 1 }));
+            return;
+          }
         }
         conditions = this.buildConditionsPayload();
       }
@@ -368,7 +438,7 @@ document.addEventListener('alpine:init', () => {
           return { position: idx, kind: 'wait', target_device_id: null, action_value: null,
                    duration_seconds: Math.max(1, waitSeconds(a)) };
         }
-        const dur = (a.kind === 'on_for' || a.kind === 'off_for') ? Math.max(60, Number(a.duration_minutes) * 60) : null;
+        const dur = (a.kind === 'on_for' || a.kind === 'off_for') ? Math.max(1, Math.round(Number(a.duration_minutes) * 60)) : null;
         return { position: idx, kind: a.kind, target_device_id: Number(a.target_device_id),
                  action_value: actionValuePayloadFor(a), duration_seconds: dur };
       });
@@ -379,9 +449,9 @@ document.addEventListener('alpine:init', () => {
         trigger_type: f.trigger_type,
         cooldown_minutes: Number(f.cooldown_minutes) || 0,
         priority: Number(f.priority) || 0,
-        days_mask: f.use_window ? listToDaysMask(f.days) : 127,
-        start_time: f.use_window ? f.start_time : null,
-        end_time: f.use_window ? f.end_time : null,
+        days_mask: windowOn ? listToDaysMask(f.days) : 127,
+        start_time: (windowOn && f.start_time) || null,
+        end_time: (windowOn && f.end_time) || null,
         conditions,
         actions,
       };
@@ -395,6 +465,8 @@ document.addEventListener('alpine:init', () => {
         this.editingId = null;
         this.f = blank();
         await this.refresh();
+        this.foldEditor();
+        toast.success(t('common.saved'));
       } finally {
         this.busy = false;
       }
@@ -419,82 +491,92 @@ document.addEventListener('alpine:init', () => {
         const path = c.http_json_path ? `.${c.http_json_path}` : '';
         const op = OP_LABEL[c.operator] || c.operator;
         const url = (c.http_url || '').replace(/^https?:\/\//, '').slice(0, 40);
-        return `HTTP(${url}${path}) ${op} ${c.threshold}`;
+        return `HTTP(${url}${path}) ${op} ${numText(c.threshold)}`;
       }
       const dev = this.dname(c.device_id);
       const m = t(METRIC_LABEL[c.metric] || c.metric);
-      if (isBoolMetric(c.metric)) {
-        const yes = Number(c.threshold) === 1;
-        const lbl = c.metric === 'motion'
-          ? (yes ? t('rules.motion_detected') : t('rules.motion_none'))
-          : (yes ? t('common.on') : t('common.off'));
-        return `${dev}.${m} = ${lbl}`;
-      }
+      if (isBoolMetric(c.metric)) return `${dev} = ${this.boolTexts(c)[boolOf(c) ? 0 : 1]}`;
       const op = OP_LABEL[c.operator] || c.operator;
-      return `${dev}.${m} ${op} ${c.threshold}`;
+      return `${dev} · ${m} ${op} ${numText(c.threshold)}`;
+    },
+    /** Conditions are evaluated from left to right: brackets show it where AND and OR are mixed. */
+    condsText(conds) {
+      let out = '';
+      let last = null;
+      [...conds].sort(byPosition).forEach((c, i) => {
+        if (i === 0) { out = this.condText(c); return; }
+        const word = c.combinator || 'AND';
+        if (last && word !== last) out = `(${out})`;
+        out += ` ${t(word === 'OR' ? 'rules.or' : 'rules.and')} ${this.condText(c)}`;
+        last = word;
+      });
+      return out;
+    },
+    /** "Heating: turn on for 30 min", "Lamp: brightness 40 %" … */
+    stepText(s) {
+      const secs = Number(s.duration_seconds || 0);
+      const m = Math.floor(secs / 60);
+      const rest = secs % 60;
+      const time = [m || !rest ? `${m} ${t('common.minutes_short')}` : '', rest ? `${rest} ${t('common.seconds_short')}` : ''].filter(Boolean).join(' ');
+      if (s.kind === 'wait') return `⏱ ${time}`;
+      const v = parseAv(s.action_value) || {};
+      const what = {
+        on_for: () => t('rules.step_on_for', { time }),
+        off_for: () => t('rules.step_off_for', { time }),
+        set_brightness: () => `${t('rules.brightness_label')} ${v.brightness} %`,
+        set_color: () => `${t('rules.color_label')} ${(v.hsv || []).join('/')}`,
+        set_temp: () => `${v.color_temp} K`,
+        set_effect: () => `${t('rules.effect_label')} ${v.effect || '—'}`,
+      }[s.kind];
+      return `${this.dname(s.target_device_id)}: ${what ? what() : t(ACTION_LABEL[s.kind] || s.kind)}`;
+    },
+    /** "22:00–06:00 · Po, Út" of a rule limited to some hours or days; '' otherwise. */
+    windowText(r) {
+      const mask = (r.days_mask ?? 127) & 127;
+      const time = r.start_time || r.end_time ? `${hm(r.start_time) || '00:00'}–${hm(r.end_time) || '24:00'}` : '';
+      const days = mask !== 127 && mask !== 0 ? DAYS.filter((_, i) => mask & (1 << i)).map(k => t(k)).join(', ') : '';
+      return [time, days].filter(Boolean).join(' · ');
     },
 
     ruleSummary(r) {
       const conds = r.conditions || [];
-      let condStr;
-      if (r.trigger_type === 'time') condStr = t('rules.summary_time');
-      else if (!conds.length) condStr = t('rules.summary_no_conditions');
-      else {
-        condStr = [...conds].sort(byPosition)
-          .map((c, i) => (i === 0 ? this.condText(c) : `${c.combinator || 'AND'} ${this.condText(c)}`))
-          .join(' ');
-      }
-
-      // Prefer the multi-step chain summary when present.
-      const chain = [...(r.actions || [])].sort(byPosition);
-      if (chain.length) {
-        const parts = chain.map((s, i) => {
-          if (s.kind === 'wait') {
-            const sec = Math.max(0, Number(s.duration_seconds || 0));
-            const m = Math.floor(sec / 60);
-            const sx = sec % 60;
-            const minU = t('common.minutes_short');
-            const secU = t('common.seconds_short');
-            const txt = m && sx ? `${m} ${minU} ${sx} ${secU}` : (m ? `${m} ${minU}` : `${sx} ${secU}`);
-            return `⏱ ${txt}`;
-          }
-          return `${i + 1}. ${this.dname(s.target_device_id)}: ${t(ACTION_KIND_LABEL[s.kind] || s.kind)}`;
-        });
-        return `${condStr} → ${parts.join(' → ')}`;
-      }
-
-      // Legacy single action stored on the rule row.
-      let av = '';
-      const v = parseAv(r.action_value);
-      if (v && typeof v === 'object') {
-        if (v.brightness != null) av = ` (${v.brightness}%)`;
-        else if (Array.isArray(v.hsv)) av = ` (HSV ${v.hsv.join(',')})`;
-        else if (v.color_temp) av = ` (${v.color_temp}K)`;
-        else if (v.effect) av = ` (${t('rules.effect_label')}: ${v.effect})`;
-      }
-      const dur = r.duration_minutes ? ` ${t('rules.on_for_label', { n: r.duration_minutes })}` : '';
-      return `${condStr} → ${this.dname(r.target_device_id)}: ${t(ACTION_LABEL[r.action] || r.action)}${av}${dur}`;
+      const when = r.trigger_type === 'time' ? t('rules.summary_time') : conds.length ? this.condsText(conds) : t('rules.summary_no_conditions');
+      // The multi-step chain, or the legacy single action stored on the rule row.
+      const chain = (r.actions || []).length ? [...r.actions].sort(byPosition)
+        : [{ kind: r.action, target_device_id: r.target_device_id, action_value: r.action_value, duration_seconds: (r.duration_minutes || 0) * 60 }];
+      return `${when} → ${chain.map(x => this.stepText(x)).join(' → ')}`;
     },
 
     // ---------------------------------------------------------------- dependencies
     depText(d) {
-      return `${this.dname(d.source_device_id)} = ${d.source_state ? 'ON' : 'OFF'} ⇒ `
-        + `${this.dname(d.target_device_id)} = ${d.required_state ? 'ON' : 'OFF'}`;
+      const word = v => t(v ? 'common.on_short' : 'common.off_short');
+      return `${this.dname(d.source_device_id)} = ${word(d.source_state)} ⇒ ${this.dname(d.target_device_id)} = ${word(d.required_state)}`;
+    },
+    async toggleDep(d) {
+      const r = await api.patch(`/api/dependencies/${d.id}`, { enabled: d.enabled ? 0 : 1 });
+      if (!r.ok) toast.error(r.error);
+      await this.refresh();
     },
     async addDep() {
       const df = this.depForm;
-      if (!df.source_device_id || !df.target_device_id) return;
-      const r = await api.post('/api/dependencies', {
-        name: df.name || `dep-${Date.now()}`,
-        enabled: true,
-        source_device_id: Number(df.source_device_id),
-        source_state: Number(df.source_state),
-        target_device_id: Number(df.target_device_id),
-        required_state: Number(df.required_state),
-      });
-      if (!r.ok) { toast.error(r.error); return; }
-      this.depForm = blankDep();
-      await this.refresh();
+      if (!df.source_device_id || !df.target_device_id) { toast.error(t('errors.dep_devices')); return; }
+      if (Number(df.source_device_id) === Number(df.target_device_id)) { toast.error(t('errors.dep_same_device')); return; }
+      if (this.busy) return;
+      this.busy = true;
+      try {
+        const r = await api.post('/api/dependencies', {
+          name: df.name,
+          source_device_id: Number(df.source_device_id),
+          source_state: Number(df.source_state),
+          target_device_id: Number(df.target_device_id),
+          required_state: Number(df.required_state),
+        });
+        if (!r.ok) { toast.error(r.error); return; }
+        this.depForm = blankDep();
+        await this.refresh();
+      } finally {
+        this.busy = false;
+      }
     },
     async delDep(id) {
       if (!confirm(t('rules.deps_delete_confirm'))) return;

@@ -5,6 +5,9 @@
 <div x-data="settingsPage" x-cloak>
   <h1 class="mb-4 text-2xl font-bold">{{ t('settings.title') }}</h1>
 
+  <div x-show="zoneDiffers" class="mb-6 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200"
+       x-text="t('settings.zone_differs', { zone: server.zone, time: String(server.time || '').slice(11, 16) })"></div>
+
   <div class="card mb-6 space-y-3">
     <h2 class="font-semibold">{{ t('settings.language') }}</h2>
     <select class="input" x-model="s.default_language">
@@ -65,11 +68,11 @@
     <div class="grid gap-3 sm:grid-cols-2">
       <div>
         <div class="label">{{ t('settings.poll_interval') }}</div>
-        <input class="input" type="number" min="60" step="10" x-model.number="s.poll_interval_seconds">
+        <input class="input" type="number" min="30" max="86400" step="10" :class="badField === 'poll_interval_seconds' ? 'border-rose-500!' : ''" x-model.number="s.poll_interval_seconds">
       </div>
       <div>
         <div class="label">{{ t('settings.offline_after') }}</div>
-        <input class="input" type="number" min="1" x-model.number="s.offline_after_failures">
+        <input class="input" type="number" min="1" max="100" :class="badField === 'offline_after_failures' ? 'border-rose-500!' : ''" x-model.number="s.offline_after_failures">
       </div>
     </div>
     <label class="flex items-center gap-2 text-sm"><input type="checkbox" class="rounded" x-model="s.rules_enabled"> {{ t('settings.rules_enabled') }}</label>
@@ -102,6 +105,14 @@
       <div>
         <div class="label">{{ t('settings.history_retention_days') }}</div>
         <input class="input" type="number" min="0" max="3650" step="1" x-model.number="s.history_retention_days">
+      </div>
+      <div>
+        <div class="label">{{ t('settings.log_retention_days') }}</div>
+        <input class="input" type="number" min="0" max="3650" step="1" x-model.number="s.log_retention_days">
+      </div>
+      <div>
+        <div class="label">{{ t('settings.task_runs_retention_days') }}</div>
+        <input class="input" type="number" min="0" max="3650" step="1" x-model.number="s.task_runs_retention_days">
       </div>
     </div>
   </div>

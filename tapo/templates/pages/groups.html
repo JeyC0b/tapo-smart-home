@@ -12,10 +12,10 @@
 
   <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
     <template x-for="g in data.groups" :key="g.id">
-      <div class="card card-hover">
+      <div class="card card-hover min-w-0">
         <div class="mb-2 flex items-center justify-between">
           <div class="flex min-w-0 items-center gap-2">
-            <span class="inline-flex" :class="anyOn(g) ? 'text-emerald-500' : 'text-slate-400'" x-html="iconSvg(g.icon || 'bulb', 18)"></span>
+            <span class="inline-flex" :class="g.counts.any_on ? 'text-emerald-500' : 'text-slate-400'" x-html="iconSvg(g.icon || 'bulb', 18)"></span>
             <span class="truncate font-semibold" x-text="g.name"></span>
             <span class="inline-flex text-slate-400">{{ icon('layers', 12) }}</span>
           </div>
@@ -25,18 +25,19 @@
           </div>
         </div>
         <button type="button" class="relative w-full rounded-xl border-2 p-3 text-lg font-bold transition disabled:opacity-60"
-                :class="anyOn(g) ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300' : 'border-slate-300 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'"
-                :disabled="toggling[g.id]" @click="toggle(g)">
-          <span x-text="anyOn(g) ? t('groups.on') : t('groups.off')"></span>
-          <span class="block text-xs font-normal" x-text="t('groups.on_count', { on: onCount(g), total: g.members.length })"></span>
+                :class="g.counts.any_on ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300' : 'border-slate-300 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'"
+                :disabled="toggling[g.id] || !g.counts.total" @click="toggle(g)">
+          <span x-text="g.counts.any_on ? t('groups.on') : t('groups.off')"></span>
+          <span class="block text-xs font-normal" x-text="t('groups.on_count', { on: g.counts.on, total: g.counts.total })"></span>
           <span x-show="toggling[g.id]" class="absolute top-2 right-2 inline-flex" x-html="spinnerSvg(16)"></span>
         </button>
         <div x-show="g.room" class="mt-1 text-xs text-slate-500" x-text="g.room"></div>
         <ul x-show="g.members.length" class="mt-2 space-y-0.5 text-xs text-slate-600 dark:text-slate-300">
           <template x-for="m in g.members" :key="m.device_id">
             <li class="flex items-center gap-1 truncate">
-              <span :class="m.state === 1 ? 'text-emerald-500' : 'text-slate-400'">●</span>
-              <span x-text="memberLabel(m)"></span>
+              <span :class="isLit(m) ? 'text-emerald-500' : 'text-slate-400'">●</span>
+              <span class="truncate" x-text="memberLabel(m)"></span>
+              <span x-show="!m.online" class="badge-err shrink-0">{{ t('common.offline') }}</span>
             </li>
           </template>
         </ul>
@@ -48,7 +49,7 @@
 
   <template x-if="editing">
     <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true"
-         @click.self="editing = null">
+         @click.self="if (pressedHere($el)) editing = null">
       <form class="max-h-[90vh] w-full max-w-2xl space-y-3 overflow-y-auto rounded-2xl bg-white p-5 shadow-xl dark:bg-slate-900"
             @submit.prevent="save()">
         <h2 class="text-lg font-bold" x-text="editing.id ? t('groups.edit_group') : t('groups.new_group')"></h2>
@@ -57,7 +58,7 @@
         <div class="grid gap-2 sm:grid-cols-3">
           <div class="sm:col-span-2">
             <div class="label">{{ t('groups.name') }}</div>
-            <input class="input" x-model="editing.name" placeholder="{{ t('groups.name_placeholder') }}">
+            <input class="input" maxlength="128" x-model="editing.name" placeholder="{{ t('groups.name_placeholder') }}">
           </div>
           <div>
             <div class="label">{{ t('groups.icon') }}</div>
@@ -74,7 +75,7 @@
 
         <div>
           <div class="label">{{ t('groups.room') }}</div>
-          <input class="input" x-model="editing.room" placeholder="{{ t('groups.room_placeholder') }}">
+          <input class="input" maxlength="64" x-model="editing.room" placeholder="{{ t('groups.room_placeholder') }}">
         </div>
 
         <div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
@@ -108,7 +109,8 @@
               <label class="flex cursor-pointer items-center gap-2 border-b border-slate-100 p-2 last:border-b-0 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800">
                 <input type="checkbox" class="rounded" :checked="editing.device_ids.includes(d.id)" @change="toggleDevice(d.id)">
                 <span class="flex-1 truncate" x-text="d.custom_name || d.tapo_alias || d.device_id"></span>
-                <span class="text-xs text-slate-500" x-text="(d.room || '—') + ' · ' + d.kind"></span>
+                <span x-show="!d.switchable" class="badge-warn">{{ t('groups.not_switchable') }}</span>
+                <span class="text-xs text-slate-500" x-text="(d.room ? d.room + ' · ' : '') + kindLabel(d.kind)"></span>
               </label>
             </template>
           </div>
