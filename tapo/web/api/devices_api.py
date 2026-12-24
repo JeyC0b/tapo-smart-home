@@ -2,90 +2,104 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter
 from starlette.requests import Request
 
-from ... import db
-from ...errors import bad_request, device_error, fail
+from ... import db, device_refs, layout
+from ...errors import device_error, fail, invalid
+from ...lights import fit, light_params
+from ...logger import log
 from ...poller import (
     command_fan,
     command_light,
     command_native_countdown,
     command_set_state,
 )
-from ...tasks import schedule_in
-from ...util import to_number
-from ..common import AppJSON, is_number, ok, path_id, read_json, read_obj
+from ...tasks import cancel_countdown, start_countdown
+from ...util import clamp, local_after, name_of, parse_json, to_number
+from ..common import AppJSON, is_number, ok, path_id, query_int, read_obj, text_or_none
 
 router = APIRouter()
 
 FLAGS = ("excluded", "is_momentary", "guest_control", "on_home")
 GRID = {"home_x": (0, 11), "home_y": (0, 999), "home_width": (1, 12), "home_height": (1, 100)}
-EDITABLE = ("custom_name", "room", "excluded", "is_momentary", "guest_control", "on_home",
-            "home_x", "home_y", "home_width", "home_height", "poll_interval_seconds")
+TEXTS = {"custom_name": 128, "room": 64}  # length of the columns
+MAX_COUNTDOWN_SECS = 30 * 86400
+
+
+def grid_value(key: str, v: Any) -> int:
+    n = to_number(v)
+    if n is None:
+        invalid(key)
+    lo, hi = GRID[key]
+    return int(clamp(n, lo, hi) + 0.5)
 
 
 @router.patch("/api/devices/{device_id}")
 async def device_update(device_id: str, request: Request):
     did = path_id(device_id)
     b = await read_obj(request)
-    fields, vals = [], []
-    for k in EDITABLE:
-        if k not in b:
-            continue
-        v = b[k]
+    values: dict[str, Any] = {}
+    for k, v in b.items():
         if k in FLAGS:
-            v = 1 if v else 0
+            values[k] = 1 if v else 0
         elif k in GRID:
-            n = to_number(v)
-            if n is None:
-                fail(400, "invalid_input", f"Invalid value for {k}.")
-            lo, hi = GRID[k]
-            v = int(min(hi, max(lo, n)) + 0.5)
+            values[k] = grid_value(k, v)
+        elif k in TEXTS:
+            values[k] = text_or_none(v, TEXTS[k])
         elif k == "poll_interval_seconds":
-            if v is None or v == "":
-                v = None
-            else:
-                n = to_number(v)
-                if n is None:
-                    fail(400, "invalid_input", "Invalid poll interval.")
-                v = int(min(86_400, max(30, n)) + 0.5)
-        elif isinstance(v, str):
-            v = v[:128] or None
-        fields.append(f"{k} = %s")
-        vals.append(v)
-    if not fields:
+            n = to_number(v)
+            if v not in (None, "") and n is None:
+                invalid(k)
+            values[k] = None if n is None else int(clamp(n, 30, 86_400) + 0.5)
+    if not values:
         fail(400, "no_changes", "No changes provided.")
-    vals.append(did)
-    await db.execute(f"UPDATE app_devices SET {', '.join(fields)} WHERE id = %s", vals)
-    return AppJSON(await db.q1("SELECT * FROM app_devices WHERE id = %s", (did,)))
+
+    async def run(c: db.TxConn) -> dict[str, Any] | None:
+        await c.execute(f"UPDATE app_devices SET {', '.join(f'{k} = %s' for k in values)} WHERE id = %s",
+                        (*values.values(), did))
+        if (values.get("on_home") or values.get("excluded") == 0) and not values.keys() & GRID.keys():
+            await layout.settle(c, "app_devices", did)
+        rows = await c.q("SELECT * FROM app_devices WHERE id = %s", (did,))
+        return rows[0] if rows else None
+
+    row = await db.tx(run)
+    if row is None:
+        fail(404, "device_not_found", "Device not found.")
+    return AppJSON({**row, "capabilities": parse_json(row.get("capabilities"), None)})
+
+
+@router.get("/api/devices/{device_id}/usage")
+async def device_usage(device_id: str):
+    """Rules, timers and groups that use the device (shown before it is deleted)."""
+    return AppJSON(await device_refs.usage([path_id(device_id)]))
 
 
 @router.delete("/api/devices/{device_id}")
 async def device_delete(device_id: str):
-    await db.execute("DELETE FROM app_devices WHERE id = %s", (path_id(device_id),))
-    return ok()
+    did = path_id(device_id)
+    dev = await db.q1("SELECT id, custom_name, tapo_alias, device_id FROM app_devices WHERE id = %s", (did,))
+    if not dev:
+        fail(404, "device_not_found", "Device not found.")
+
+    async def run(c: db.TxConn) -> dict[str, list[str]]:
+        rules = await device_refs.release(c, [did])
+        await c.execute("DELETE FROM app_devices WHERE id = %s", (did,))
+        return rules
+
+    rules = await db.tx(run)
+    await log("warn" if any(rules.values()) else "info", "api", f"device {name_of(dev)} deleted",
+              rules if any(rules.values()) else None)
+    return ok({"ok": True, **rules})
 
 
-@router.post("/api/devices/reorder")
-async def devices_reorder(request: Request):
-    b = await read_json(request, default=None)
-    if not isinstance(b, list):
-        bad_request("expected array of {id, sort_order}")
-    items = []
-    for it in b:
-        i = to_number((it or {}).get("id")) if isinstance(it, dict) else None
-        so = to_number((it or {}).get("sort_order")) if isinstance(it, dict) else None
-        if i is None or so is None:
-            bad_request("invalid id/sort_order")
-        items.append((int(so), int(i)))
-
-    async def run(c: db.TxConn) -> None:
-        for so, i in items:
-            await c.execute("UPDATE app_devices SET sort_order = %s WHERE id = %s", (so, i))
-
-    await db.tx(run)
-    return ok({"ok": True, "updated": len(items)})
+async def _device(did: int, columns: str = "id") -> dict[str, Any]:
+    d = await db.q1(f"SELECT {columns} FROM app_devices WHERE id = %s", (did,))
+    if not d:
+        fail(404, "device_not_found", "Device not found.")
+    return d
 
 
 @router.post("/api/devices/{device_id}/state")
@@ -93,7 +107,7 @@ async def device_state(device_id: str, request: Request):
     did = path_id(device_id)
     b = await read_obj(request)
     if not isinstance(b.get("on"), bool):
-        bad_request("on:boolean required")
+        invalid("on")
     try:
         await command_set_state(did, b["on"])
     except Exception as e:  # noqa: BLE001
@@ -101,26 +115,16 @@ async def device_state(device_id: str, request: Request):
     return ok()
 
 
-def light_params(b: dict) -> dict:
-    p: dict = {}
-    if is_number(b.get("brightness")):
-        p["brightness"] = int(b["brightness"])
-    hsv = b.get("hsv")
-    if isinstance(hsv, list) and len(hsv) == 3 and all(is_number(x) for x in hsv):
-        p["hsv"] = [int(x) for x in hsv]
-    if is_number(b.get("color_temp")):
-        p["color_temp"] = int(b["color_temp"])
-    if isinstance(b.get("effect"), str):
-        p["effect"] = b["effect"]
-    return p
-
-
 @router.post("/api/devices/{device_id}/light")
 async def device_light(device_id: str, request: Request):
     did = path_id(device_id)
-    p = light_params(await read_obj(request))
+    wanted = light_params(await read_obj(request))
+    if not wanted:
+        invalid("light parameters")
+    d = await _device(did, "capabilities")
+    p = fit(wanted, parse_json(d.get("capabilities"), {}))
     if not p:
-        bad_request("no light parameters")
+        fail(400, "device_unsupported", "The device does not support this.")
     try:
         await command_light(did, **p)
     except Exception as e:  # noqa: BLE001
@@ -132,8 +136,8 @@ async def device_light(device_id: str, request: Request):
 async def device_fan(device_id: str, request: Request):
     did = path_id(device_id)
     b = await read_obj(request)
-    if not is_number(b.get("speed")):
-        bad_request("speed:number required")
+    if not is_number(b.get("speed")) or not 0 <= b["speed"] <= 4:
+        invalid("speed")
     try:
         await command_fan(did, int(b["speed"]))
     except Exception as e:  # noqa: BLE001
@@ -141,24 +145,35 @@ async def device_fan(device_id: str, request: Request):
     return ok()
 
 
+def countdown_params(b: dict[str, Any]) -> tuple[float, str]:
+    if not is_number(b.get("seconds")) or not 0 < b["seconds"] <= MAX_COUNTDOWN_SECS:
+        fail(400, "countdown_minutes", "Enter a time greater than 0.")
+    if b.get("action") not in ("on", "off", "toggle"):
+        invalid("action")
+    return float(b["seconds"]), b["action"]
+
+
 @router.post("/api/devices/{device_id}/countdown")
 async def device_countdown(device_id: str, request: Request):
-    """{seconds, action: on|off|toggle, native?} — native uses the device's own countdown (on/off only)."""
+    """{seconds, action: on|off|toggle, native?} — native uses the device's own countdown (on/off only).
+
+    A new countdown replaces the pending one of the same card.
+    """
     did = path_id(device_id)
     b = await read_obj(request)
-    if not is_number(b.get("seconds")) or b["seconds"] <= 0:
-        bad_request("seconds:>0")
-    if b.get("action") not in ("on", "off", "toggle"):
-        bad_request("action: on|off|toggle")
-    try:
-        if b.get("native") and b["action"] != "toggle":
-            await command_native_countdown(did, int(b["seconds"]), b["action"])
-            return ok({"ok": True, "mode": "native"})
-        task_id = await schedule_in(did, b["seconds"], b["action"], f"countdown {b['action']} {_num(b['seconds'])}s")
-        return ok({"ok": True, "mode": "app", "task_id": task_id})
-    except Exception as e:  # noqa: BLE001
-        await device_error(e, "countdown")
+    seconds, action = countdown_params(b)
+    await _device(did)
+    if b.get("native") and action != "toggle":
+        try:
+            await command_native_countdown(did, int(seconds), action)
+        except Exception as e:  # noqa: BLE001
+            await device_error(e, "countdown")
+        return ok({"ok": True, "mode": "native", "action": action, "run_at": local_after(seconds)})
+    task_id, run_at = await start_countdown(f"device:{did}", [did], seconds, action)
+    return ok({"ok": True, "mode": "app", "task_id": task_id, "action": action, "run_at": run_at})
 
 
-def _num(v: float) -> str:
-    return str(int(v)) if float(v).is_integer() else str(v)
+@router.delete("/api/devices/{device_id}/countdown")
+async def device_countdown_cancel(device_id: str, request: Request):
+    """?task=<id> cancels one countdown of the card, otherwise all of them."""
+    return ok({"ok": True, "cancelled": await cancel_countdown(f"device:{path_id(device_id)}", query_int(request, "task", 0))})

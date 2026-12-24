@@ -11,6 +11,7 @@ so an existing installation keeps its password and sessions:
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import hashlib
 import hmac
@@ -51,8 +52,9 @@ async def set_admin_password(plain: str) -> None:
     if not plain or len(plain) < MIN_PASSWORD_LEN:
         raise ValueError(f"Password must be at least {MIN_PASSWORD_LEN} characters long.")
     salt = secrets.token_hex(16)
+    hashed = await asyncio.to_thread(_scrypt_hash, plain, salt)
     await set_setting("admin_password_salt", salt)
-    await set_setting("admin_password_hash", _scrypt_hash(plain, salt))
+    await set_setting("admin_password_hash", hashed)
     # The password changed — every existing session is invalid now.
     await db.execute("DELETE FROM app_admin_sessions")
 
@@ -71,7 +73,8 @@ async def verify_admin_password(plain: str) -> bool:
     try:
         if stored.startswith(_SCRYPT_PREFIX):
             expected = bytes.fromhex(stored[len(_SCRYPT_PREFIX):])
-            return hmac.compare_digest(_scrypt(plain, salt), expected)
+            # scrypt is slow on purpose: not on the event loop, which also runs the timers and rules.
+            return hmac.compare_digest(await asyncio.to_thread(_scrypt, plain, salt), expected)
         legacy = hashlib.sha256(f"{salt}:{plain}".encode()).digest()
         if not hmac.compare_digest(legacy, bytes.fromhex(stored)):
             return False
@@ -104,14 +107,16 @@ async def is_valid_session(token: str | None) -> bool:
     if not token or len(token) > 64:
         return False
     row = await db.q1(
-        "SELECT token FROM app_admin_sessions WHERE token = %s AND expires_at > NOW() LIMIT 1", (token,)
+        """SELECT last_seen_at IS NULL OR last_seen_at < NOW() - INTERVAL 1 HOUR AS stale
+             FROM app_admin_sessions WHERE token = %s AND expires_at > NOW() LIMIT 1""", (token,)
     )
     if not row:
         return False
-    try:  # best-effort touch
-        await db.execute("UPDATE app_admin_sessions SET last_seen_at = NOW() WHERE token = %s", (token,))
-    except Exception:  # noqa: BLE001
-        pass
+    if row["stale"]:  # not on every request: each one would be a committed write
+        try:
+            await db.execute("UPDATE app_admin_sessions SET last_seen_at = NOW() WHERE token = %s", (token,))
+        except Exception:  # noqa: BLE001
+            pass
     return True
 
 
@@ -127,14 +132,13 @@ async def purge_expired_sessions() -> int:
 # dashboard must work for guests.
 _ADMIN_ONLY_READS = [
     re.compile(r"^/api/hubs(/|$)"),
+    re.compile(r"^/api/devices(/|$)"),      # what uses a device; guests only send commands
     re.compile(r"^/api/rules(/|$)"),
     re.compile(r"^/api/dependencies(/|$)"),
     re.compile(r"^/api/timers(/|$)"),
-    re.compile(r"^/api/scheduled-tasks(/|$)"),
     re.compile(r"^/api/discover(/|$)"),
     re.compile(r"^/api/groups$"),           # the group LIST; /api/groups/:id/* stays guest-usable
     re.compile(r"^/api/widgets$"),          # the widget LIST; /api/widgets/:id/value stays public
-    re.compile(r"^/api/widgets/proxy$"),    # server-side fetch of an arbitrary URL
 ]
 
 _ADMIN_ONLY_PAGES = re.compile(r"^/(settings|devices|rules|widgets|logs|timers|groups)(/|$)")

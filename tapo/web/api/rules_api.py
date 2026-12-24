@@ -8,7 +8,7 @@ from fastapi import APIRouter
 from starlette.requests import Request
 
 from ... import db
-from ...errors import bad_request, fail
+from ...errors import bad_request, fail, invalid
 from ...rule_validation import (
     VALID_RULE_ACTIONS,
     VALID_TRIGGERS,
@@ -18,8 +18,8 @@ from ...rule_validation import (
     validate_actions,
     validate_conditions,
 )
-from ...util import dumps, parse_json, to_number
-from ..common import AppJSON, ok, path_id, read_obj
+from ...util import clamp, dumps, parse_json, to_number
+from ..common import AppJSON, ok, path_id, read_obj, text_or_none
 
 router = APIRouter()
 
@@ -43,64 +43,84 @@ async def rules_list():
     return AppJSON(await load_rules())
 
 
-def _str_or_none(v: Any) -> str | None:
-    return None if v is None or v == "" else str(v)
+def _rule_values(b: dict[str, Any]) -> dict[str, Any]:
+    """Validated columns of app_rules for the keys present in a request body."""
+    v: dict[str, Any] = {}
+    if "name" in b:
+        v["name"] = text_or_none(b["name"], 128)
+        if not v["name"]:
+            invalid("name")
+    if "enabled" in b:
+        v["enabled"] = 1 if b["enabled"] else 0
+    if "trigger_type" in b:
+        if b["trigger_type"] not in VALID_TRIGGERS:
+            invalid("trigger_type")
+        v["trigger_type"] = b["trigger_type"]
+    for k, lo, hi in (("cooldown_minutes", 0, 43_200), ("priority", -1000, 1000)):
+        if k in b:
+            v[k] = int(clamp(to_number(b[k]) or 0, lo, hi))
+    for k in ("start_time", "end_time"):
+        if k in b:
+            v[k] = str(b[k])[:8] if b[k] else None
+    if "days_mask" in b:
+        n = to_number(b["days_mask"])
+        v["days_mask"] = 127 if n is None else int(n) & 127
+    # The legacy single action. The UI always sends actions[].
+    if "target_device_id" in b:
+        v["target_device_id"] = int(to_number(b["target_device_id"]) or 0)
+    if "action" in b:
+        if b["action"] not in VALID_RULE_ACTIONS:
+            invalid("action")
+        v["action"] = b["action"]
+    if "action_value" in b:
+        av = b["action_value"]
+        v["action_value"] = None if av in (None, "") else av if isinstance(av, str) else dumps(av)
+    if "duration_minutes" in b:
+        n = to_number(b["duration_minutes"])
+        v["duration_minutes"] = None if n is None else int(clamp(n, 1, 43_200))
+    return v
 
 
-def _num_or_none(v: Any) -> float | None:
-    return None if v is None or v == "" else to_number(v)
+def _check(r: dict[str, Any]) -> None:
+    """A rule that watches only the clock needs a time or a day, or it would simply always be true."""
+    if r.get("trigger_type") == "time" and not (r.get("start_time") or r.get("end_time")) \
+            and (r.get("days_mask") or 127) == 127:
+        fail(400, "rule_needs_window", "A rule that is triggered by time only needs a time window or selected days.")
+    if r.get("days_mask") == 0:
+        fail(400, "rule_no_day", "Select at least one day.")
 
 
-def _av(v: Any) -> str | None:
-    if v is None:
-        return None
-    return v if isinstance(v, str) else dumps(v)
+async def _check_devices(conditions: list[Any] | None, actions: list[Any] | None, *more: Any) -> None:
+    ids = {int(to_number(x) or 0) for x in more}
+    ids |= {int(to_number(c.get("device_id")) or 0) for c in conditions or [] if (c.get("source_type") or "device") == "device"}
+    ids |= {int(to_number(a.get("target_device_id")) or 0) for a in actions or [] if a.get("kind") != "wait"}
+    if ids:
+        found = await db.q(f"SELECT id FROM app_devices WHERE id IN ({','.join(['%s'] * len(ids))})", list(ids))
+        if len(found) != len(ids):
+            fail(400, "device_not_found", "One of the devices no longer exists.")
 
 
 @router.post("/api/rules")
 async def rules_create(request: Request):
     b = await read_obj(request)
-    if not b.get("name"):
-        bad_request("name required")
-    trigger = b.get("trigger_type") or "sensor"
-    if trigger not in VALID_TRIGGERS:
-        bad_request("invalid trigger_type")
+    values = {"trigger_type": "sensor", "days_mask": 127, **_rule_values({"name": None, **b})}
     conditions = b["conditions"] if isinstance(b.get("conditions"), list) else []
     actions = b["actions"] if isinstance(b.get("actions"), list) else []
-    if trigger in ("sensor", "device_state") and not conditions:
-        bad_request(f"at least one condition required for trigger {trigger}")
-    validate_conditions(conditions)
+    if values["trigger_type"] != "time" and not conditions:
+        bad_request("at least one condition required")
+    _check(values)
+    await validate_conditions(conditions)
     validate_actions(actions)
-
     if actions:
-        mirror = first_action_mirror(actions)
-        if mirror is None:
-            bad_request("rule must contain at least one non-wait action")
-    else:
-        if not b.get("target_device_id"):
-            bad_request("target_device_id (or actions[]) required")
-        if not b.get("action"):
-            bad_request("action (or actions[]) required")
-        if b["action"] not in VALID_RULE_ACTIONS:
-            bad_request("invalid action")
-        dur = _num_or_none(b.get("duration_minutes"))
-        mirror = {"target_device_id": int(to_number(b["target_device_id"]) or 0), "action": str(b["action"]),
-                  "action_value": _av(b.get("action_value")), "duration_minutes": None if dur is None else int(dur)}
+        values.update(first_action_mirror(actions))
+    elif not values.get("target_device_id") or not values.get("action"):
+        bad_request("actions[] required")
+    await _check_devices(conditions, actions, values["target_device_id"])
 
     async def run(c: db.TxConn) -> int:
         _, rule_id = await c.execute(
-            """INSERT INTO app_rules
-                 (name, enabled, trigger_type, target_device_id, action, action_value, duration_minutes,
-                  cooldown_minutes, priority, start_time, end_time, days_mask)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (
-                str(b["name"])[:128], 0 if b.get("enabled") in (False, 0) else 1, trigger,
-                mirror["target_device_id"], mirror["action"], mirror["action_value"], mirror["duration_minutes"],
-                int(to_number(b.get("cooldown_minutes")) or 0), int(to_number(b.get("priority")) or 0),
-                _str_or_none(b.get("start_time")), _str_or_none(b.get("end_time")),
-                int(to_number(b.get("days_mask")) if to_number(b.get("days_mask")) is not None else 127) & 127,
-            ),
-        )
+            f"INSERT INTO app_rules ({', '.join(values)}) VALUES ({', '.join(['%s'] * len(values))})",
+            tuple(values.values()))
         await insert_conditions(c, rule_id, conditions)
         await insert_actions(c, rule_id, actions)
         return rule_id
@@ -108,48 +128,33 @@ async def rules_create(request: Request):
     return AppJSON({"id": await db.tx(run)})
 
 
-RULE_FIELDS = ("name", "enabled", "trigger_type", "target_device_id", "action", "action_value", "duration_minutes",
-               "cooldown_minutes", "priority", "start_time", "end_time", "days_mask")
-
-
 @router.patch("/api/rules/{rule_id}")
 async def rules_update(rule_id: str, request: Request):
     rid = path_id(rule_id)
-    if not await db.q1("SELECT id FROM app_rules WHERE id = %s", (rid,)):
+    old = await db.q1("SELECT * FROM app_rules WHERE id = %s", (rid,))
+    if not old:
         fail(404, "not_found", "Rule not found.")
     b = await read_obj(request)
-    values: dict[str, Any] = {}
-    for k, v in b.items():
-        if k not in RULE_FIELDS:
-            continue
-        if k == "action_value":
-            values[k] = _av(v)
-        elif k == "enabled":
-            values[k] = 1 if v else 0
-        else:
-            values[k] = None if v == "" else v
-    if "trigger_type" in values and values["trigger_type"] not in VALID_TRIGGERS:
-        bad_request("invalid trigger_type")
-    if "action" in values and values["action"] not in VALID_RULE_ACTIONS:
-        bad_request("invalid action")
-    if "days_mask" in values:
-        n = to_number(values["days_mask"])
-        values["days_mask"] = 127 if n is None else int(n) & 127
-
+    values = _rule_values(b)
     conditions = b.get("conditions") if isinstance(b.get("conditions"), list) else None
     actions = b.get("actions") if isinstance(b.get("actions"), list) else None
-    # Validate everything before writing anything.
-    if conditions is not None:
-        validate_conditions(conditions)
-    if actions is not None:
-        validate_actions(actions)
-        mirror = first_action_mirror(actions) if actions else None
-        if mirror:
-            for k, v in mirror.items():
-                if k not in b:  # the caller's explicit legacy fields win
-                    values[k] = v
     if not values and conditions is None and actions is None:
-        bad_request("no fields")
+        fail(400, "no_changes", "No changes provided.")
+    # Validate everything before writing anything. A plain on/off of an old rule is always allowed.
+    if values.keys() - {"enabled"}:
+        _check({**old, **values})
+    if conditions is not None:
+        await validate_conditions(conditions)
+    if (conditions is not None or values.get("enabled")) and {**old, **values}["trigger_type"] != "time":
+        # Also when it is switched on again: a deleted device may have taken its last condition with it.
+        left = len(conditions) if conditions is not None else (await db.q1(
+            "SELECT COUNT(*) AS c FROM app_rule_conditions WHERE rule_id = %s", (rid,)))["c"]
+        if not left:
+            fail(400, "rule_no_condition", "The rule has no condition.")
+    if actions:
+        validate_actions(actions)
+        values.update(first_action_mirror(actions))
+    await _check_devices(conditions, actions, *([values["target_device_id"]] if "target_device_id" in values else []))
 
     async def run(c: db.TxConn) -> None:
         if values:
@@ -180,18 +185,28 @@ async def deps_list():
 @router.post("/api/dependencies")
 async def deps_create(request: Request):
     b = await read_obj(request)
-    name = str(b.get("name") or "").strip()
     src, tgt = to_number(b.get("source_device_id")), to_number(b.get("target_device_id"))
-    if not name:
-        bad_request("name required")
-    if src is None or tgt is None:
-        bad_request("source/target device id required")
+    if not src or not tgt:
+        fail(400, "dep_devices", "Pick the source and the target device.")
+    if int(src) == int(tgt):
+        fail(400, "dep_same_device", "The source and the target must be different devices.")
+    await _check_devices(None, None, src, tgt)
     _, dep_id = await db.execute(
         """INSERT INTO app_dependencies (name, enabled, source_device_id, source_state, target_device_id, required_state)
            VALUES (%s,1,%s,%s,%s,%s)""",
-        (name[:128], int(src), 1 if b.get("source_state") else 0, int(tgt), 1 if b.get("required_state") else 0),
+        (text_or_none(b.get("name"), 128) or "", int(src), 1 if b.get("source_state") else 0, int(tgt),
+         1 if b.get("required_state") else 0),
     )
     return AppJSON({"id": dep_id})
+
+
+@router.patch("/api/dependencies/{dep_id}")
+async def deps_update(dep_id: str, request: Request):
+    b = await read_obj(request)
+    if "enabled" not in b:
+        fail(400, "no_changes", "No changes provided.")
+    await db.execute("UPDATE app_dependencies SET enabled = %s WHERE id = %s", (1 if b["enabled"] else 0, path_id(dep_id)))
+    return ok()
 
 
 @router.delete("/api/dependencies/{dep_id}")

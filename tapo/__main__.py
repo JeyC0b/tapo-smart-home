@@ -24,7 +24,7 @@ def _serve(args: argparse.Namespace) -> int:
         workers=1,  # the scheduler must run exactly once
         proxy_headers=True,
         forwarded_allow_ips=config.forwarded_allow_ips,
-        log_level="warning",
+        log_level="info" if args.access_log else "warning",  # uvicorn writes the access log at INFO
         access_log=args.access_log,
         server_header=False,
     )

@@ -35,7 +35,7 @@ from .api import (
 )
 from .common import AppJSON
 from .pages import router as pages_router
-from .render import STATIC_DIR, render_error
+from .render import STATIC_DIR, asset_hash, render_error
 
 _log = logging.getLogger("tapo.web")
 
@@ -45,7 +45,6 @@ ADMIN_REQUIRED = {"message": "Administrator password required.", "code": "admin_
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_console_logging()
-    kasa.simulate_writes = config.simulate_devices
     try:
         await db.init_pool()
     except Exception as e:  # noqa: BLE001 - keep serving; every request reports the DB error
@@ -80,6 +79,18 @@ def _same_origin(origin: str, request: Request) -> bool:
     hosts = {h.strip().lower() for h in (request.headers.get("host", ""), request.headers.get("x-forwarded-host", ""))
              if h.strip()}
     return netloc in hosts
+
+
+class VersionedStatic(StaticFiles):
+    """Static files; their URLs carry a content hash (render.static_url), so browsers may keep them for good."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            # Only the current hash: during an update a page of the old version may ask for its own one.
+            versioned = scope.get("query_string", b"") == f"v={asset_hash(path.replace(os.sep, '/'))}".encode()
+            response.headers["cache-control"] = "public, max-age=31536000, immutable" if versioned else "no-cache"
+        return response
 
 
 class AccessMiddleware:
@@ -130,7 +141,7 @@ class AccessMiddleware:
             origin = request.headers.get("origin")
             if origin and not _same_origin(origin, request):
                 return AppJSON({"message": "Cross-site request blocked.", "code": "forbidden"}, status_code=403)
-        if not admin and auth.is_admin_only_read(path):
+        elif not admin and auth.is_admin_only_read(path):
             return AppJSON(ADMIN_REQUIRED, status_code=401)
         role = auth.mutation_role(path, method)
         if role == "admin-only" and not admin:
@@ -171,7 +182,8 @@ class SecurityHeadersMiddleware:
 
 
 def _is_api(request: Request) -> bool:
-    return request.url.path.startswith("/api/")
+    """Called by a script, which wants JSON also when something went wrong."""
+    return request.url.path.startswith("/api/") or request.query_params.get("_data") == "1"
 
 
 def create_app() -> FastAPI:
@@ -222,7 +234,7 @@ def create_app() -> FastAPI:
     for module in (auth_api, hubs_api, devices_api, groups_api, rules_api, timers_api, widgets_api):
         app.include_router(module.router)
     app.include_router(pages_router)
-    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    app.mount("/static", VersionedStatic(directory=str(STATIC_DIR)), name="static")
 
     app.add_middleware(AccessMiddleware)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
