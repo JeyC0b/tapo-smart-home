@@ -1,11 +1,12 @@
 """Background loops of the (single) server process.
 
 * master tick (10 s, first after 3 s): polls the hubs whose interval has
-  elapsed, in parallel, then evaluates the rules. Effective interval per hub =
-  MIN(hub override, child overrides, global), floored at 30 s; global = DB
-  setting > POLL_INTERVAL_SECONDS env > 180 s. A hub that has been offline
-  for a while is polled less often (at most every 5 minutes).
-* task tick (10 s): due timers.
+  elapsed, in parallel, then evaluates the rules. Interval of a hub = the shortest
+  one its devices ask for (device override, else hub override, else global),
+  floored at 30 s. A hub that has been offline for a while is polled less often
+  (at most every 5 minutes).
+  Rules that depend on the time of day are also evaluated once a minute without a poll.
+* task tick (10 s): starts due timers.
 * widget tick (15 s): HTTP widget cache refresh.
 * retention (1 min after start, then hourly): prunes logs, readings, task
   runs, finished timers and expired admin sessions.
@@ -22,10 +23,9 @@ from typing import Any
 
 from . import db, poller
 from .auth import purge_expired_sessions
-from .config import config
-from .logger import log
-from .rules import evaluate_rules
-from .settings import get_setting
+from .logger import log, log_throttled, reset_throttle
+from .rules import evaluate_rules, needs_clock
+from .settings import DEFAULTS, get_number, get_setting
 from .tasks import run_due_scheduled_tasks
 from .widget_cache import refresh_due_widgets
 
@@ -33,27 +33,18 @@ GLOBAL_FLOOR_SECS = 30
 DEFAULT_POLL_SECS = 180
 OFFLINE_BACKOFF_CAP = 300
 MAX_PARALLEL_TICKS = 3
+TICK_SECS = 10
+RULES_CLOCK_SECS = 40  # checked every 10 s, and a poll may come in between: at least once in every minute
 
 _log = logging.getLogger("tapo.scheduler")
 
 
-async def global_poll_interval() -> tuple[int, str]:
-    raw = await get_setting("poll_interval_seconds", "")
-    try:
-        db_secs = int(float(raw)) if raw else 0
-    except ValueError:
-        db_secs = 0
-    if db_secs > 0:
-        return max(GLOBAL_FLOOR_SECS, db_secs), "settings"
-    if config.poll_interval_env:
-        return max(GLOBAL_FLOOR_SECS, config.poll_interval_env), "POLL_INTERVAL_SECONDS"
-    return DEFAULT_POLL_SECS, "default"
+async def global_poll_interval() -> int:
+    return max(GLOBAL_FLOOR_SECS, int(await get_number("poll_interval_seconds", DEFAULT_POLL_SECS)))
 
 
-def effective_interval(global_secs: int, hub_override: int | None, child_override: int | None,
-                       fail_streak: int = 0, offline_after: int = 3) -> int:
-    overrides = [x for x in (hub_override, child_override) if x is not None and x > 0]
-    eff = max(GLOBAL_FLOOR_SECS, min([*overrides, global_secs]) if overrides else global_secs)
+def effective_interval(wanted_secs: float, fail_streak: int = 0, offline_after: int = 3) -> int:
+    eff = max(GLOBAL_FLOOR_SECS, int(wanted_secs))
     if fail_streak >= offline_after:
         k = fail_streak - offline_after + 1
         eff = min(eff * 2 ** min(k, 10), max(eff, OFFLINE_BACKOFF_CAP))
@@ -62,7 +53,7 @@ def effective_interval(global_secs: int, hub_override: int | None, child_overrid
 
 async def _prune(table: str, column: str, days: float, extra_where: str = "") -> None:
     """Delete rows older than `days` in batches; `days <= 0` keeps everything.
-    Table/column/extra_where are literals from this module — never user input."""
+    Table/column (or expression)/extra_where are literals from this module — never user input."""
     if days <= 0:
         return
     cutoff = dt.datetime.now().replace(microsecond=0) - dt.timedelta(days=days)
@@ -82,9 +73,10 @@ class Scheduler:
         self._tasks: list[asyncio.Task] = []
         self._polling: set[int] = set()
         self._ticks_in_flight = 0
-        self._task_tick_running = False
         self._rules_running = False
         self._rules_pending = False
+        self._rules_at = 0.0
+        self._db_down = False
         self.started = False
         self.last_poll: dt.datetime | None = None
         self.last_task_tick: dt.datetime | None = None
@@ -96,10 +88,10 @@ class Scheduler:
             return
         self.started = True
         try:
-            secs, source = await global_poll_interval()
+            secs = await global_poll_interval()
             rules_on = (await get_setting("rules_enabled", "1")) == "1"
             await log("info", "scheduler",
-                      f"started — poll interval {secs} s ({source}), minimum {GLOBAL_FLOOR_SECS} s, "
+                      f"started — poll interval {secs} s, minimum {GLOBAL_FLOOR_SECS} s, "
                       f"rules {'enabled' if rules_on else 'disabled'}")
             await self._check_clock()
         except Exception as e:  # noqa: BLE001 - the loops below retry on their own
@@ -124,11 +116,27 @@ class Scheduler:
             started = time.monotonic()
             try:
                 await fn()
+                await self._db_ok()
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001 - a loop must never die
-                await log("error", "scheduler", f"{getattr(fn, '__name__', 'tick')} failed", {"err": str(e)})
+                await self._report(getattr(fn, "__name__", "tick"), e)
             await asyncio.sleep(max(0.5, interval - (time.monotonic() - started)))
+
+    async def _report(self, what: str, e: Exception) -> None:
+        if db.is_connection_error(e):
+            # All loops fail at once and every few seconds: one line is enough.
+            self._db_down = True
+            await log_throttled("db-down", 600, "error", "scheduler", "the database is not reachable — trying again",
+                                {"err": str(e) or type(e).__name__})
+        else:
+            await log("error", "scheduler", f"{what} failed", {"err": str(e) or type(e).__name__})
+
+    async def _db_ok(self) -> None:
+        if self._db_down:
+            self._db_down = False
+            reset_throttle("db-down")
+            await log("info", "scheduler", "the database is reachable again")
 
     async def _check_clock(self) -> None:
         try:
@@ -154,42 +162,44 @@ class Scheduler:
             try:
                 await self._master_tick()
             except Exception as e:  # noqa: BLE001
-                await log("error", "scheduler", "master tick failed", {"err": str(e)})
+                await self._report("master tick", e)
             finally:
                 self._ticks_in_flight -= 1
 
         db.spawn(run, name="tapo-master-tick")
 
     async def _master_tick(self) -> None:
-        global_secs, _ = await global_poll_interval()
-        try:
-            offline_after = max(1, int(float(await get_setting("offline_after_failures", "3") or 3)))
-        except ValueError:
-            offline_after = 3
+        global_secs = await global_poll_interval()
+        offline_after = max(1, int(await get_number("offline_after_failures", 3)))
+        # The age comes from the database clock alone. It is negative after the clock went back (end
+        # of summer time): then the hub is due as well, not in an hour.
         rows = await db.q(
-            """SELECT h.id, h.poll_interval_seconds AS hub_pi, MIN(d.poll_interval_seconds) AS child_pi,
-                      h.last_polled_at
-                 FROM app_hubs h
-                 LEFT JOIN app_devices d ON d.hub_id = h.id AND d.poll_interval_seconds IS NOT NULL
+            """SELECT h.id, MIN(COALESCE(d.poll_interval_seconds, h.poll_interval_seconds, %s)) AS wanted,
+                      TIMESTAMPDIFF(SECOND, h.last_polled_at, NOW()) AS age
+                 FROM app_hubs h LEFT JOIN app_devices d ON d.hub_id = h.id
                 WHERE h.enabled = 1
-                GROUP BY h.id, h.poll_interval_seconds, h.last_polled_at"""
+                GROUP BY h.id, h.last_polled_at""",
+            (global_secs,),
         )
-        current = dt.datetime.now()
         due: list[int] = []
         for r in rows:
-            eff = effective_interval(global_secs, r.get("hub_pi"), r.get("child_pi"),
-                                     poller.hub_fail_streak(r["id"]), offline_after)
-            last = r.get("last_polled_at")
-            if (last is None or (current - last).total_seconds() >= eff) and r["id"] not in self._polling:
+            eff = effective_interval(r["wanted"], poller.hub_fail_streak(r["id"]), offline_after)
+            age = r.get("age")
+            # Half a tick early: otherwise each poll slips to the next tick (610 s instead of 600 s), and "on for 10
+            # minutes" of a rule that stays true ends a few seconds before the evaluation that would extend it.
+            if (age is None or age < -120 or age >= eff - TICK_SECS / 2) and r["id"] not in self._polling:
                 due.append(r["id"])
         if not due:
+            if time.monotonic() - self._rules_at >= RULES_CLOCK_SECS:
+                self._rules_at = time.monotonic()
+                if await needs_clock():
+                    await self.request_rules_eval()
             return
 
         async def poll(hub_id: int) -> None:
             self._polling.add(hub_id)
             try:
                 await poller.poll_one(hub_id)
-                await db.execute("UPDATE app_hubs SET last_polled_at = NOW() WHERE id = %s", (hub_id,))
             except Exception as e:  # noqa: BLE001
                 await log("error", "scheduler", f"poll hub {hub_id} failed", {"err": str(e)})
             finally:
@@ -208,10 +218,11 @@ class Scheduler:
         try:
             while True:
                 self._rules_pending = False
+                self._rules_at = time.monotonic()
                 try:
                     await evaluate_rules()
                 except Exception as e:  # noqa: BLE001
-                    await log("error", "scheduler", "rules eval failed", {"err": str(e)})
+                    await self._report("rules eval", e)
                 if not self._rules_pending:
                     break
         finally:
@@ -220,30 +231,16 @@ class Scheduler:
     # ---- other loops
 
     async def _task_tick(self) -> None:
-        if self._task_tick_running:
-            return
-        self._task_tick_running = True
-        try:
-            await run_due_scheduled_tasks()
-            self.last_task_tick = dt.datetime.now()
-        finally:
-            self._task_tick_running = False
+        await run_due_scheduled_tasks()
+        self.last_task_tick = dt.datetime.now()
 
     async def _widget_tick(self) -> None:
         await refresh_due_widgets()
 
     async def _retention_tick(self) -> None:
-        async def days(key: str, default: float) -> float:
-            raw = await get_setting(key, "")
-            try:
-                return float(raw) if raw != "" else default
-            except ValueError:
-                return default
-
-        log_days = await days("log_retention_days", 30)
-        read_days = await days("readings_retention_days", 30)
-        history_days = await days("history_retention_days", 365)
-        run_days = await days("task_runs_retention_days", 30)
+        log_days, read_days, history_days, run_days = [
+            await get_number(k, DEFAULTS[k])
+            for k in ("log_retention_days", "readings_retention_days", "history_retention_days", "task_runs_retention_days")]
         await _prune("app_logs", "created_at", log_days)
         await _prune("app_readings", "created_at", read_days)
         try:
@@ -252,7 +249,9 @@ class Scheduler:
             if db.error_code(e) != 1146:
                 raise
         await _prune("app_task_runs", "ran_at", run_days)
-        await _prune("app_scheduled_tasks", "created_at", run_days, "status IN ('done','failed','cancelled')")
+        # By the time it finished: a monthly timer's row is a month old when it runs.
+        await _prune("app_scheduled_tasks", "COALESCE(executed_at, created_at)", run_days,
+                     "status IN ('done','failed','cancelled')")
         await purge_expired_sessions()
 
     def status(self) -> dict[str, Any]:
