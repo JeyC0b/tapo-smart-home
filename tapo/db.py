@@ -1,11 +1,12 @@
-"""MySQL/MariaDB access — one aiomysql pool for the whole process.
+"""MariaDB access — one aiomysql pool for the whole process.
 
 * `q()` returns rows as dicts with DECIMAL → float and TIME → 'HH:MM:SS'
   (the shapes the rest of the app and the browser expect).
 * `execute()` returns `(rowcount, lastrowid)`.
 * Both transparently retry ONCE when the pooled connection turned out to be
   dead (DB restart, idle timeout) — the statement had not reached the server,
-  so a retry cannot apply it twice.
+  so a retry cannot apply it twice — or when the statement lost against a
+  concurrent transaction and was undone.
 * `tx()` runs several statements atomically on one connection.
 
 Placeholders are `%s` (PyMySQL style). Always pass values as parameters.
@@ -23,6 +24,7 @@ import contextvars
 import datetime as dt
 import decimal
 import logging
+import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -46,8 +48,17 @@ _pool_lock = asyncio.Lock()
 _RECONNECT_ERRNOS = {2003, 2006, 2055}
 
 # MariaDB error codes callers sometimes care about.
+ER_CHECKREAD = 1020
 ER_DUP_ENTRY = 1062
+ER_LOCK_WAIT_TIMEOUT = 1205
+ER_LOCK_DEADLOCK = 1213
 ER_NO_REFERENCED_ROW = 1452
+
+# The server rolled everything back because of a concurrent transaction: run it again. Besides a deadlock
+# this is "record has changed since last read" of MariaDB 11.6+ (innodb_snapshot_isolation is on there):
+# a transaction may not write to a row that somebody else has changed since its first SELECT.
+_CONFLICTS = {ER_LOCK_DEADLOCK, ER_CHECKREAD}
+_TX_ATTEMPTS = 5
 
 
 @dataclass
@@ -98,6 +109,10 @@ def error_code(exc: BaseException) -> int | None:
     return None
 
 
+def is_conflict(exc: BaseException) -> bool:
+    return error_code(exc) in _CONFLICTS
+
+
 def is_connection_error(exc: BaseException) -> bool:
     """True for "the database is not reachable" failures (used to quiet log spam)."""
     if isinstance(exc, (ConnectionError, OSError, asyncio.TimeoutError)):
@@ -143,8 +158,8 @@ async def _run(sql: str, params: Sequence[Any] | None, fetch: bool) -> Any:
         except pymysql.err.OperationalError as e:
             if error_code(e) in _RECONNECT_ERRNOS or error_code(e) == 2013:
                 broken = True
-            if attempt == 1 and error_code(e) in _RECONNECT_ERRNOS:
-                _log.debug("DB connection was dead (%s), retrying once", e)
+            if attempt == 1 and (error_code(e) in _RECONNECT_ERRNOS or is_conflict(e)):
+                _log.debug("retrying once: %s", e)
                 continue
             raise
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -205,12 +220,27 @@ class TxConn:
 
 
 async def tx(fn: Callable[[TxConn], Awaitable[T]]) -> T:
-    """Run `fn` in one transaction: commit on success, roll back on any exception."""
+    """Run `fn` in one transaction: commit on success, roll back on any exception.
+
+    After a conflict with a concurrent transaction `fn` runs again from the start, so it must not
+    do anything outside the database that adds up.
+    """
     pinned = _pinned.get()
     if pinned is not None:
         # Dry run: we are already inside a transaction that will be rolled back.
         return await fn(TxConn(pinned.conn, pinned.lock))
+    for attempt in range(1, _TX_ATTEMPTS):
+        try:
+            return await _tx_once(fn)
+        except pymysql.err.MySQLError as e:
+            if not is_conflict(e):
+                raise
+            _log.debug("transaction conflict (%s), attempt %s", e, attempt)
+            await asyncio.sleep(random.uniform(0.01, 0.04) * attempt)
+    return await _tx_once(fn)
 
+
+async def _tx_once(fn: Callable[[TxConn], Awaitable[T]]) -> T:
     pool = await _get_pool()
     conn = await pool.acquire()
     try:
@@ -244,13 +274,14 @@ async def dry_run_scope() -> AsyncIterator[None]:
     pinned = _Pinned(conn)
     token = _pinned.set(pinned)
     try:
-        await conn.begin()
+        await conn.autocommit(False)
         yield
     finally:
         _pinned.reset(token)
         async with pinned.lock:
             try:
                 await conn.rollback()
+                await conn.autocommit(True)
             except Exception:  # noqa: BLE001
                 conn.close()
         pool.release(conn)

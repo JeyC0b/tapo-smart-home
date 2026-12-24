@@ -30,6 +30,19 @@ _db_fail_reported_at = 0.0
 _throttle: dict[str, float] = {}
 
 
+class _HandledByLibrary(logging.Filter):
+    """Drops what python-kasa reports as an error and then solves itself.
+
+    Many devices end an encrypted session earlier than they announce. The next request gets a 403,
+    the library logs an ERROR with the whole request, logs in again and repeats it. When that fails
+    as well it raises, and the poller reports the device.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        return not (message.startswith("Query failed after successful authentication") and "status is 403" in message)
+
+
 def setup_console_logging() -> None:
     level = _PY_LEVEL.get(config.console_log_level, logging.INFO)
     root = logging.getLogger()
@@ -42,6 +55,9 @@ def setup_console_logging() -> None:
     _console.setLevel(level)
     # python-kasa is chatty at INFO/WARNING about transient device hiccups we already report.
     logging.getLogger("kasa").setLevel(logging.ERROR)
+    transport = logging.getLogger("kasa.transports.klaptransport")
+    if not any(isinstance(f, _HandledByLibrary) for f in transport.filters):
+        transport.addFilter(_HandledByLibrary())
     logging.getLogger("aiomysql").setLevel(logging.WARNING)
 
 
@@ -68,12 +84,13 @@ def invalidate_log_level_cache() -> None:
 async def log(level: str, source: str, message: str, meta: Any = None) -> None:
     if level not in LEVEL_RANK:
         level = "info"
+    # The console has its own level (CONSOLE_LOG_LEVEL), the setting is about the Logs page.
+    if _console.isEnabledFor(_PY_LEVEL[level]):
+        suffix = f" {dumps(meta)}" if meta not in (None, {}, []) else ""
+        _console.log(_PY_LEVEL[level], "%s: %s%s", source, message, suffix)
     minimum = await _current_level()
     if LEVEL_RANK[level] < LEVEL_RANK[minimum]:
         return
-
-    suffix = f" {dumps(meta)}" if meta not in (None, {}, []) else ""
-    _console.log(_PY_LEVEL[level], "%s: %s%s", source, message, suffix)
 
     if config.dry_run and not db.in_dry_run_scope():
         return  # dry run: never persist anything outside a rolled-back request scope

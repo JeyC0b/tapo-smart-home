@@ -5,12 +5,38 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import re
 from typing import Any
 
 
 def now() -> dt.datetime:
     """Current local wall-clock time, naive — the same convention the DB uses (DATETIME, local)."""
     return dt.datetime.now().replace(microsecond=0)
+
+
+def local_after(seconds: float) -> dt.datetime:
+    """Wall-clock time `seconds` from now (naive local, whole seconds).
+
+    Counted in UTC, so a clock change in between does not make an interval an hour longer or
+    shorter. The hour repeated in autumn exists twice but the DATETIME columns cannot tell the
+    passes apart: a result in the second pass moves to the end of that hour (rather late than early).
+    """
+    t = dt.datetime.fromtimestamp(dt.datetime.now().timestamp() + seconds)  # sets `fold`, astimezone() does not
+    if t.fold:
+        t = t.replace(minute=0, second=0, fold=0) + dt.timedelta(hours=1)
+    return t.replace(microsecond=0)
+
+
+def age_seconds(then: dt.datetime | None, current: dt.datetime | None = None) -> float:
+    """Seconds since `then`; infinite when it is unknown or lies in the future.
+
+    A time in the future means that the clock went back (end of summer time, a correction):
+    whatever waits for an interval must then act now and not wait for the clock to catch up.
+    """
+    if then is None:
+        return math.inf
+    age = ((current or dt.datetime.now()) - then).total_seconds()
+    return age if age > -120 else math.inf
 
 
 def to_local_naive(value: dt.datetime) -> dt.datetime:
@@ -109,6 +135,21 @@ def to_number(value: Any) -> float | None:
         except ValueError:
             return None
     return f if math.isfinite(f) else None
+
+
+# A number written as text, with an optional unit: "21.5", "21,5", "1 234,5", "-3.4 °C", "55%". Times
+# ("16:05"), dates and lists are not numbers. static/js/app.js has the same definition (numberFromText).
+_NUMBER_TEXT = re.compile(r"^([+-]?\d[\d\s]*(?:[.,]\d+)?(?:[eE][+-]?\d+)?)\s*(?:[^\W\d_°%]|[°%])?[^\d:;,\-]{0,10}$")
+
+
+def number_from_text(value: Any) -> float | None:
+    """The number an API answered with, also when it came as text; None when it is not a number as a whole."""
+    if not isinstance(value, str):
+        return to_number(value) if not isinstance(value, (list, dict)) else None
+    if len(value) > 64:
+        return None
+    m = _NUMBER_TEXT.match(value.strip())
+    return to_number(re.sub(r"\s", "", m.group(1)).replace(",", ".")) if m else None
 
 
 def to_int(value: Any, default: int | None = None) -> int | None:
