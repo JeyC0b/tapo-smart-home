@@ -34,7 +34,11 @@ async def read_json(request: Request, default: Any = None) -> Any:
         if len(raw) > MAX_BODY:
             bad_request("The request is too large.", status=413)
     try:
-        return json.loads(raw) if raw else ({} if default is None else default)
+        text = raw.decode("utf-8-sig", "replace")
+        body = json.loads(text)
+        if "\\ud" in text.lower():  # may be half of an emoji that was cut off: that is no text, and cannot be stored
+            body = json.loads(dumps(body).encode("utf-8", "ignore"))
+        return body
     except (ValueError, RecursionError):
         return {} if default is None else default
 

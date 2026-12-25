@@ -41,7 +41,6 @@ MAX_POINTS = 400
 BUCKETS = (60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400)
 MAX_SERIES = 6
 RECORD_MIN_GAP = 55.0  # seconds between two recorded points of one series
-ER_NO_SUCH_TABLE = 1146
 
 # metric -> (app_readings column, unit, decimals, scale). `state` becomes the
 # share of time the device was on (0–100 %) within each bucket.
@@ -54,6 +53,11 @@ DEVICE_METRICS: dict[str, tuple[str, str, int, float]] = {
 
 _COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _last_recorded: dict[str, float] = {}
+
+
+def _known(word: Any, words: dict[str, Any]) -> bool:
+    """A list or an object sent instead of a word is just not among them (a dict cannot be asked for it)."""
+    return isinstance(word, str) and word in words
 
 
 def bucket_for(range_secs: int) -> int:
@@ -75,7 +79,7 @@ async def record(series_key: str, value: float) -> bool:
             (series_key, value),
         )
     except Exception as e:
-        if db.error_code(e) == ER_NO_SUCH_TABLE:
+        if db.error_code(e) == db.ER_NO_SUCH_TABLE:
             await log_throttled("history-table-missing", 3600, "warn", "history",
                                 "Table app_history is missing; run `python -m tapo migrate`.")
             return False
@@ -98,7 +102,7 @@ async def delete_series(series_key: str) -> None:
     try:
         await db.execute("DELETE FROM app_history WHERE series_key = %s", (series_key,))
     except Exception as e:
-        if db.error_code(e) != ER_NO_SUCH_TABLE:
+        if db.error_code(e) != db.ER_NO_SUCH_TABLE:
             raise
 
 
@@ -174,7 +178,7 @@ class WidgetSource:
             return await _bucketed("app_history WHERE series_key = %s", (meta.key,), "value",
                                    start, end, bucket, "recorded_at")
         except Exception as e:
-            if db.error_code(e) == ER_NO_SUCH_TABLE:
+            if db.error_code(e) == db.ER_NO_SUCH_TABLE:
                 return []
             raise
 
@@ -182,7 +186,7 @@ class WidgetSource:
         try:
             return await _latest("app_history WHERE series_key = %s", (meta.key,), "value", start, end, "recorded_at")
         except Exception as e:
-            if db.error_code(e) == ER_NO_SUCH_TABLE:
+            if db.error_code(e) == db.ER_NO_SUCH_TABLE:
                 return None
             raise
 
@@ -222,7 +226,7 @@ def sanitize_series(raw: Any) -> list[dict[str, Any]]:
     """Keep only well-formed series specs (used when a chart widget is saved)."""
     out: list[dict[str, Any]] = []
     for s in raw if isinstance(raw, list) else []:
-        if not isinstance(s, dict) or s.get("source") not in SOURCES:
+        if not isinstance(s, dict) or not _known(s.get("source"), SOURCES):
             continue
         spec: dict[str, Any] = {"source": s["source"]}
         if s["source"] == "widget":
@@ -231,7 +235,7 @@ def sanitize_series(raw: Any) -> list[dict[str, Any]]:
                 continue
         elif s["source"] == "device":
             spec["device_id"] = to_int(s.get("device_id"))
-            spec["metric"] = s.get("metric") if s.get("metric") in DEVICE_METRICS else "temperature"
+            spec["metric"] = s["metric"] if _known(s.get("metric"), DEVICE_METRICS) else "temperature"
             if not spec["device_id"]:
                 continue
         label = str(s.get("label") or "").strip()[:64]
@@ -248,7 +252,7 @@ def sanitize_series(raw: Any) -> list[dict[str, Any]]:
 def sanitize_chart_config(cfg: Any) -> dict[str, Any]:
     cfg = dict(cfg) if isinstance(cfg, dict) else {}
     cfg["series"] = sanitize_series(cfg.get("series"))
-    if cfg.get("range") not in RANGES:
+    if not _known(cfg.get("range"), RANGES):
         cfg["range"] = DEFAULT_RANGE
     for k in ("night_from", "night_to"):
         if k in cfg:
@@ -262,7 +266,7 @@ def sanitize_chart_config(cfg: Any) -> dict[str, Any]:
 
 async def query(specs: list[dict[str, Any]], range_key: str | None, end_ms: Any = None) -> dict[str, Any]:
     """Bucketed points for each series over [end - range, end] (end defaults to now, DB clock)."""
-    key = range_key if range_key in RANGES else DEFAULT_RANGE
+    key = range_key if _known(range_key, RANGES) else DEFAULT_RANGE
     span = RANGES[key]
     now_s = int(float((await db.q1("SELECT UNIX_TIMESTAMP() AS now") or {}).get("now") or time.time()))
     end_n = to_number(end_ms)

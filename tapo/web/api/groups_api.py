@@ -16,7 +16,7 @@ from ...logger import log
 from ...poller import command_light
 from ...tasks import cancel_countdown, start_countdown, switch_for_good
 from ...util import dumps, name_of, parse_json, to_number
-from ..common import AppJSON, is_admin, ok, path_id, query_int, read_obj, text_or_none
+from ..common import MAX_ID, AppJSON, is_admin, ok, path_id, query_int, read_obj, text_or_none
 from .devices_api import countdown_params
 
 router = APIRouter()
@@ -58,7 +58,7 @@ async def load_members() -> dict[int, list[dict[str, Any]]]:
 
 @router.get("/api/groups")
 async def groups_list():
-    groups = await db.q("SELECT id, name, icon, room, enabled, config, created_at FROM app_device_groups ORDER BY name")
+    groups = await db.q("SELECT id, name, icon, room, enabled, config, created_at FROM app_device_groups ORDER BY name, id")
     members = await load_members()
     out = []
     for g in groups:
@@ -85,7 +85,7 @@ def _group_values(b: dict[str, Any], creating: bool) -> dict[str, Any]:
 
 
 async def _set_members(c: db.TxConn, gid: int, raw: list[Any]) -> None:
-    ids = list(dict.fromkeys(int(n) for n in map(to_number, raw) if n))
+    ids = list(dict.fromkeys(int(n) for n in map(to_number, raw) if n and 0 < n <= MAX_ID))
     await c.execute("DELETE FROM app_device_group_members WHERE group_id = %s", (gid,))
     for pos, dev in enumerate(ids):
         await c.execute(  # a device that was deleted meanwhile is left out
