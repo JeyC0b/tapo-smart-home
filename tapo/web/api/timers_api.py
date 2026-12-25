@@ -11,12 +11,15 @@ from starlette.requests import Request
 
 from ... import db
 from ...errors import fail, invalid
+from ...rules import end_replanned
 from ...tasks import (
     REPEAT_KINDS,
     TIMER_ACTIONS,
+    end_dropped,
     give_up_retries,
     is_executing,
     is_vacation,
+    leads_nowhere,
     plan_first_run,
     skip_next_run,
 )
@@ -46,6 +49,8 @@ async def list_timers(view: str, page: int, size: int) -> dict[str, Any]:
               {where} ORDER BY {order} LIMIT %s OFFSET %s""",
         (size, (page - 1) * size),
     )
+    for r in rows:  # "on for an hour" and "off for an hour" overlap: one of the switch-backs will have nothing to do
+        r["stays"] = r["status"] == "pending" and bool(r["is_revert"]) and await leads_nowhere(r, r["run_at"])
     return {"timers": rows, "total": total, "page": page, "pageSize": size, "totalPages": pages, "view": view}
 
 
@@ -58,6 +63,7 @@ async def timers_list(request: Request):
 # ---------------------------------------------------------------- values
 
 _HHMM = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d(:[0-5]\d)?$")
+MAX_DELAY = 10 * 366 * 86_400  # seconds
 _NUMBERS = {  # column: (minimum, maximum, default when it is empty)
     "repeat_interval": (1, 10_000, 1),
     "duration_minutes": (1, 43_200, None),
@@ -130,7 +136,9 @@ def _repeats(t: dict[str, Any]) -> bool:
 
 def _check(t: dict[str, Any]) -> None:
     """Rules that concern several values of the resulting timer."""
-    if t["action"] in ("on_for", "off_for") and not t.get("duration_minutes"):
+    vacation = t.get("is_random") and t["action"] == "on"
+    if (t["action"] in ("on_for", "off_for") and not t.get("duration_minutes")) or (vacation and not (
+            0 < (t.get("vacation_min_duration_min") or 0) <= (t.get("vacation_max_duration_min") or 0))):
         fail(400, "timer_duration", "Enter a duration of at least 1 minute.")
     if t.get("is_random"):
         if not is_vacation(t):
@@ -167,8 +175,10 @@ def _rows(t: dict[str, Any], whole: bool) -> tuple[str, tuple[int, ...]]:
 @router.post("/api/timers")
 async def timers_create(request: Request):
     b = await read_obj(request)
-    if not b.get("run_at") and (to_number(b.get("in_seconds")) or 0) > 0:
-        b["run_at"] = local_after(to_number(b["in_seconds"]))
+    if not b.get("run_at") and (seconds := to_number(b.get("in_seconds")) or 0) > 0:
+        if seconds > MAX_DELAY:
+            fail(400, "timer_bad_time", "Invalid date/time.")
+        b["run_at"] = local_after(seconds)
     t = {"action": None, "repeat_kind": "once", "repeat_interval": 1, "days_mask": 127, "is_random": 0,
          **await _values(b)}
     if t["action"] is None:
@@ -211,6 +221,8 @@ async def timers_update(timer_id: str, request: Request):
                  WHERE status = 'pending' AND {where}""", args)
         if not n:
             _too_late()
+        if old["is_revert"]:
+            await end_dropped(old)
         return ok()
     if old["status"] != "pending":
         _too_late()
@@ -243,6 +255,11 @@ async def timers_update(timer_id: str, request: Request):
     if replan or retarget:
         # A new schedule or other devices: the attempts so far concern the previous run.
         values.update(attempt_count=0, retry_at=None, retry_targets=None, error_message=None)
+    changed = old["is_revert"] and (retarget or _repeats(t))
+    if changed:  # an automatic switch-back with another action or device is an ordinary timer from now on
+        values.update(is_revert=0, base_state=None, rule_id=None, parent_task_id=None)
+    elif old["base_state"] is not None and replan:  # and one with another time is carried out in any case
+        values["base_state"] = int(t["action"] == "on")
     values["next_created"] = 0
 
     async def run(c: db.TxConn) -> int:
@@ -268,6 +285,10 @@ async def timers_update(timer_id: str, request: Request):
         await give_up_retries("id = %s", (tid,))
     if not await db.tx(run):
         _too_late()
+    if changed:
+        await end_dropped(old)
+    elif old["is_revert"] and old["rule_id"]:
+        end_replanned(old["rule_id"], old["device_id"])
     return ok({"ok": True, "run_at": values.get("run_at", old["run_at"])})
 
 
@@ -291,11 +312,13 @@ async def timers_skip(timer_id: str):
 async def timers_delete(timer_id: str, request: Request):
     """Delete a row; ?whole=1 deletes a repeating timer including the run that is queued after it."""
     tid = path_id(timer_id)
-    t = await db.q1("SELECT id, parent_task_id FROM app_scheduled_tasks WHERE id = %s", (tid,))
+    t = await db.q1("SELECT id, parent_task_id, status, is_revert, action, rule_id, device_id FROM app_scheduled_tasks WHERE id = %s", (tid,))
     if t:
         where, args = _rows(t, request.query_params.get("whole") == "1")
         await give_up_retries(where, args)
         await db.execute(f"DELETE FROM app_scheduled_tasks WHERE {where}", args)
+        if t["status"] == "pending" and t["is_revert"]:
+            await end_dropped(t)
     return ok()
 
 

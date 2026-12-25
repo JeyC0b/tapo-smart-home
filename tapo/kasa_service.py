@@ -772,7 +772,8 @@ class KasaService:
 
     async def set_light(self, ip: str, username: str, password: str, device_id: str, *,
                         brightness: int | None = None, hsv: list[int] | None = None,
-                        color_temp: int | None = None, effect: str | None = None) -> dict[str, Any]:
+                        color_temp: int | None = None, effect: str | None = None, only_lit: bool = False) -> dict[str, Any]:
+        """Switches the lamp on as well, unless `only_lit`: then a lamp that is off stays as it is ("unlit" in the answer)."""
         if self.simulate_writes:
             applied = {k: v for k, v in (("brightness", brightness), ("hsv", hsv), ("color_temp", color_temp),
                                          ("effect", effect)) if v is not None}
@@ -801,6 +802,8 @@ class KasaService:
             # Most bulbs ignore colour/brightness while off. Ending an effect must not switch one on.
             only_stop = stop_effect and m_bri is None and m_col is None and m_tmp is None
             if not only_stop and hasattr(target, "is_on") and not _safe(lambda: target.is_on):
+                if only_lit:
+                    return {"ok": True, "applied": {}, "unlit": True}
                 try:
                     await target.set_state(True)
                     applied["auto_on"] = True

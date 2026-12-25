@@ -9,14 +9,15 @@ from .errors import bad_request, fail
 from .net_guard import UnsafeUrlError, assert_public_url
 from .util import dumps, to_number
 
-VALID_METRICS = {"temperature", "humidity", "state", "battery", "energy_w", "motion", "http_value"}
-VALID_OPS = {"lt", "lte", "gt", "gte", "eq", "neq"}
-VALID_SOURCES = {"device", "http"}
-VALID_HTTP_METHODS = {"GET", "POST"}
-VALID_TRIGGERS = {"sensor", "time", "device_state"}
+# Tuples: a list or an object sent instead of a word is then simply not among them (a set cannot be asked for it).
+VALID_METRICS = ("temperature", "humidity", "state", "battery", "energy_w", "motion", "http_value")
+VALID_OPS = ("lt", "lte", "gt", "gte", "eq", "neq")
+VALID_SOURCES = ("device", "http")
+VALID_HTTP_METHODS = ("GET", "POST")
+VALID_TRIGGERS = ("sensor", "time", "device_state")
 # Legacy single-action column (app_rules.action) — no 'wait'.
-VALID_RULE_ACTIONS = {"on", "off", "toggle", "on_for", "off_for", "set_brightness", "set_color", "set_temp", "set_effect"}
-VALID_ACTION_KINDS = VALID_RULE_ACTIONS | {"wait"}
+VALID_RULE_ACTIONS = ("on", "off", "toggle", "on_for", "off_for", "set_brightness", "set_color", "set_temp", "set_effect")
+VALID_ACTION_KINDS = (*VALID_RULE_ACTIONS, "wait")
 MAX_STEPS = 20
 MAX_SECONDS = 30 * 86400
 MAX_THRESHOLD = 1e9  # DECIMAL(14,4)
@@ -25,7 +26,7 @@ URL_LEN, PATH_LEN = 512, 255
 
 def _positive(v: Any) -> bool:
     n = to_number(v)
-    return n is not None and 0 < n <= MAX_SECONDS
+    return n is not None and 1 <= n <= MAX_SECONDS  # stored in whole seconds
 
 
 async def validate_conditions(conditions: list[Any]) -> None:
@@ -145,6 +146,6 @@ def first_action_mirror(actions: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "target_device_id": int(to_number(first.get("target_device_id")) or 0),
         "action": str(first["kind"]),
-        "action_value": None if av is None else (av if isinstance(av, str) else dumps(av)),
+        "action_value": dumps(av) if isinstance(av, (dict, list)) else None,
         "duration_minutes": max(1, int(dur / 60 + 0.5)) if first.get("kind") in ("on_for", "off_for") and dur else None,
     }

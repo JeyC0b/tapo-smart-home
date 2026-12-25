@@ -13,8 +13,8 @@ from ... import db
 from ...errors import describe, device_error, fail, invalid
 from ...lights import fit, light_params
 from ...logger import log
-from ...poller import command_light, command_set_state
-from ...tasks import cancel_countdown, start_countdown
+from ...poller import command_light
+from ...tasks import cancel_countdown, start_countdown, switch_for_good
 from ...util import dumps, name_of, parse_json, to_number
 from ..common import AppJSON, is_admin, ok, path_id, query_int, read_obj, text_or_none
 from .devices_api import countdown_params
@@ -189,7 +189,7 @@ async def groups_toggle(group_id: str, request: Request):
     b = await read_obj(request)
     name, members = await _members(gid, request)
     target = b["on"] if isinstance(b.get("on"), bool) else not any(is_lit(m) for m in members)
-    r = await _fan_out(name, "on" if target else "off", members, lambda m: command_set_state(m["device_id"], target))
+    r = await _fan_out(name, "on" if target else "off", members, lambda m: switch_for_good(m["device_id"], target))
     return ok({"ok": True, "state": target, **r})
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from fastapi import APIRouter
@@ -22,6 +23,8 @@ from ...util import clamp, dumps, parse_json, to_number
 from ..common import AppJSON, ok, path_id, read_obj, text_or_none
 
 router = APIRouter()
+
+_HHMM = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d(:[0-5]\d)?$")
 
 
 async def load_rules() -> list[dict[str, Any]]:
@@ -61,7 +64,9 @@ def _rule_values(b: dict[str, Any]) -> dict[str, Any]:
             v[k] = int(clamp(to_number(b[k]) or 0, lo, hi))
     for k in ("start_time", "end_time"):
         if k in b:
-            v[k] = str(b[k])[:8] if b[k] else None
+            if b[k] and not _HHMM.match(str(b[k])):
+                invalid(k)
+            v[k] = str(b[k]) if b[k] else None
     if "days_mask" in b:
         n = to_number(b["days_mask"])
         v["days_mask"] = 127 if n is None else int(n) & 127
@@ -73,8 +78,8 @@ def _rule_values(b: dict[str, Any]) -> dict[str, Any]:
             invalid("action")
         v["action"] = b["action"]
     if "action_value" in b:
-        av = b["action_value"]
-        v["action_value"] = None if av in (None, "") else av if isinstance(av, str) else dumps(av)
+        av = parse_json(b["action_value"])
+        v["action_value"] = dumps(av) if isinstance(av, (dict, list)) else None
     if "duration_minutes" in b:
         n = to_number(b["duration_minutes"])
         v["duration_minutes"] = None if n is None else int(clamp(n, 1, 43_200))
@@ -154,6 +159,8 @@ async def rules_update(rule_id: str, request: Request):
     if actions:
         validate_actions(actions)
         values.update(first_action_mirror(actions))
+    elif actions is not None and not (values.get("target_device_id") and values.get("action")):
+        bad_request("actions[] required")
     await _check_devices(conditions, actions, *([values["target_device_id"]] if "target_device_id" in values else []))
 
     async def run(c: db.TxConn) -> None:

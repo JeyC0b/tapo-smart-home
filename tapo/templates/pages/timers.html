@@ -43,9 +43,11 @@
               <!-- A pending timer whose device did not answer keeps retrying;
                    show when the next attempt is due so the state is not a mystery. -->
               <div x-show="timer.status === 'pending' && timer.retry_at" class="text-[10px] text-amber-600 dark:text-amber-400"
-                   x-text="t('timers.retry_at', { ts: stamp(timer.retry_at) }) + ' · ' + t('timers.attempt_badge', { n: timer.attempt_count })"></div>
+                   x-text="t('timers.retry_at', { ts: stamp(timer.retry_at) }) + (timer.attempt_count ? ' · ' + t('timers.attempt_badge', { n: timer.attempt_count }) : '')"></div>
               <div x-show="timer.error_message" class="max-w-72 text-[10px] wrap-anywhere" :title="timer.error_message || ''" :class="timer.status === 'cancelled' ? 'text-slate-500' : 'text-rose-500'"
                    x-text="reasonText(timer)"></div>
+              <div x-show="timer.stays" class="max-w-72 text-[10px] text-slate-500"
+                   x-text="t(timer.action === 'on' ? 'timers.stays_off' : 'timers.stays_on')"></div>
             </td>
             <td class="pr-2">
               <span class="font-medium" x-text="actionLabel(timer.action)"></span>

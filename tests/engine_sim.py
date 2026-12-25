@@ -21,7 +21,7 @@ from tapo.config import ROOT
 from tapo.migrate import statements
 
 START = dt.datetime(2026, 12, 24, 8, 0)
-clock = types.SimpleNamespace(now=0.0)  # seconds since START
+clock = types.SimpleNamespace(now=0.0, wrong=0.0)  # seconds since START, and by how much the clock on the wall was corrected
 
 
 # ---------------------------------------------------------------- time
@@ -50,7 +50,7 @@ class _DateTime(dt.datetime):
 
 
 def _seconds():
-    return START.timestamp() + clock.now
+    return START.timestamp() + clock.now + clock.wrong
 
 
 _dt = types.SimpleNamespace(datetime=_DateTime, timedelta=dt.timedelta, date=dt.date, UTC=dt.UTC)
@@ -160,7 +160,7 @@ class Database:
 class Device:
     def __init__(self, name, ip, state, lamp, temperature):
         self.name, self.ip, self.state, self.lamp, self.temperature = name, ip, state, lamp, temperature
-        self.brightness = 50 if lamp else None
+        self.brightness, self.effect = (50, "Off") if lamp else (None, None)
         self.reachable = True
         self.faults = []   # of the next commands: "unconfirmed" (but done), "lost" (neither), or seconds it takes longer
         self.changes = []  # (seconds, state)
@@ -193,7 +193,8 @@ class Devices:
             await asyncio.sleep(0.3)
             return [{"device_id": d.name, "tapo_alias": d.name, "kind": "switch" if d.temperature is None else "sensor",
                      "state": d.state, "temperature": d.temperature, "brightness": d.brightness, "available": d.reachable,
-                     "capabilities": {"brightness": True} if d.lamp else {}} for d in self.all.values() if d.ip == ip]
+                     "capabilities": {"brightness": True, "light_effect": {"current": d.effect}} if d.lamp else {}}
+                    for d in self.all.values() if d.ip == ip]
         return await self._talk(ip, read)
 
     async def _command(self, ip, name, do):
@@ -220,21 +221,23 @@ class Devices:
         _, failed = await self._command(ip, name, do)
         return {"ok": True, "verified": not failed, "actual": int(on != failed)}
 
-    async def set_light(self, ip, _user, _password, name, *, brightness, **_):
-        lit = False
+    async def set_light(self, ip, _user, _password, name, *, brightness=None, effect=None, only_lit=False, **_):
+        lit = unlit = False
 
         def do(d, works):
-            nonlocal lit
-            if works:
+            nonlocal lit, unlit
+            unlit = only_lit and not d.state
+            if works and not unlit:
                 lit = not d.state
                 d.turn(True)
-                d.brightness = brightness
+                d.brightness, d.effect = brightness or d.brightness, effect or d.effect
         _, failed = await self._command(ip, name, do)
         if failed:
             e = ConnectionResetError("lost the connection")
             e.auto_on = lit
             raise e
-        return {"ok": True, "applied": {"brightness": brightness, **({"auto_on": True} if lit else {})}}
+        applied = {"brightness": brightness, "effect": effect, "auto_on": lit}
+        return {"ok": True, "applied": {k: v for k, v in applied.items() if v}, "unlit": unlit}
 
 
 # ---------------------------------------------------------------- the home
@@ -243,7 +246,7 @@ class Home:
     """Set it up, then `run()` it once. Devices and rules are called by their names."""
 
     def __init__(self, monkeypatch, seed=0, poll=600):
-        clock.now = 0.0
+        clock.now = clock.wrong = 0.0
         self.db, self.names, self._tasks = Database(), {}, set()
         self.devices = Devices(self.db, random.Random(seed))
         for name in ("q", "q1", "execute", "tx"):
@@ -277,7 +280,7 @@ class Home:
         return cur.rowcount, cur.lastrowid
 
     def rule(self, name, *steps, when=None, **columns):
-        """Steps: ("on", device), ("on_for", device, seconds), ("wait", seconds), ("set_brightness", device, percent).
+        """Steps: ("on", device), ("on_for", device, seconds), ("wait", seconds), ("set_brightness", device, percent), ("set_effect", device, name).
         `when`: (device, metric, operator, number); a room of its own that is cold from the start if omitted."""
         first = next(s for s in steps if s[0] != "wait")
         if when is None:
@@ -292,10 +295,10 @@ class Home:
         self.db.run("DELETE FROM app_rule_actions WHERE rule_id = %s", (self.names[name],))
         for i, (kind, *args) in enumerate(steps):
             value = args[-1] if kind == "wait" or len(args) > 1 else None
+            light = kind.startswith("set_")
             self._insert("app_rule_actions", rule_id=self.names[name], position=i, kind=kind,
                          target_device_id=None if kind == "wait" else self.names[args[0]],
-                         duration_seconds=None if kind == "set_brightness" else value,
-                         action_value=util.dumps({"brightness": value}) if kind == "set_brightness" else None)
+                         duration_seconds=None if light else value, action_value=util.dumps({kind[4:]: value}) if light else None)
 
     def depends(self, source, source_state, target, required_state):
         self._insert("app_dependencies", name="", source_device_id=self.names[source], source_state=source_state,
@@ -309,20 +312,36 @@ class Home:
     def enable(self, rule, on=True):
         self.db.run("UPDATE app_rules SET enabled = %s WHERE id = %s", (int(on), self.names[rule]))
 
-    def timer(self, device, action, minutes=None):
-        self._insert("app_scheduled_tasks", device_id=self.names[device], action=action, run_at=util.now(), duration_minutes=minutes)
+    def timer(self, device, action, minutes=None, **columns):
+        """Now, for one device or a list of them."""
+        ids = [self.names[d] for d in ([device] if isinstance(device, str) else device)]
+        self._insert("app_scheduled_tasks", **{
+            "device_id": ids[0], "device_ids": util.dumps(ids) if len(ids) > 1 else None, "action": action, "run_at": util.now(),
+            "duration_minutes": minutes, **columns})
 
     async def cancel_timer(self, device, action):
         """What the button of the timers page does."""
         where, args = "device_id = %s AND action = %s", (self.names[device], action)
         await tasks.give_up_retries(where, args)
+        rows = [r for r in self.timers() if r["device_id"] == self.names[device] and r["action"] == action]
         self.db.run(f"UPDATE app_scheduled_tasks SET status = 'cancelled' WHERE status = 'pending' AND {where}", args)
+        for r in rows:
+            if r["is_revert"]:
+                await tasks.end_dropped(r)
+
+    def move_timer(self, device, action, minutes):
+        """The same for its edit button: the planned time becomes `minutes` from now."""
+        for r in self.timers():
+            if r["device_id"] == self.names[device] and r["action"] == action:
+                self.db.run("UPDATE app_scheduled_tasks SET run_at = %s WHERE id = %s", (util.local_after(minutes * 60), r["id"]))
+                if r["rule_id"] and r["is_revert"]:
+                    rules.end_replanned(r["rule_id"], r["device_id"])
 
     def by_hand(self, device, on):
         """Somebody taps the card on the dashboard."""
         async def command():
             try:
-                await poller.command_set_state(self.names[device], bool(on))
+                await tasks.switch_for_good(self.names[device], bool(on))
             except Exception:  # noqa: BLE001 - shown on the page
                 pass
         self._spawn(command)
@@ -358,10 +377,10 @@ class Home:
 
     @staticmethod
     def forget():
-        for name in ("_claims", "_lights", "_forced"):
+        for name in ("_claims", "_chains", "_lights", "_forced"):
             setattr(rules, name, {})
-        for memory in (rules._was_true, rules._running, rules._http_cache, tasks._running, tasks._executing, tasks._tail, tasks._under_way,
-                       poller._health, poller._unavailable_children, poller._commanded_at, poller._rechecks, logger._throttle):
+        for memory in (rules._was_true, rules._running, rules._turns, rules._http_cache, tasks._running, tasks._executing, tasks._tail, tasks._under_way, tasks._on_its_way,
+                       poller._health, poller._unavailable_children, poller._commanded_at, poller._ends, poller._rechecks, logger._throttle):
             memory.clear()
         logger._cached_at = float("-inf")
 

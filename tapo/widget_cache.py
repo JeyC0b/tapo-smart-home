@@ -156,7 +156,9 @@ async def get_widget_value(widget_id: int, force: bool = False) -> dict[str, Any
     visible = {"enabled": w["enabled"], "on_home": w["on_home"]}
     never_read = w.get("cached_at") is None and widget_id not in _tried_at
     if force or (never_read and w["enabled"]):
-        return {**await asyncio.shield(refresh(widget_id)), "refreshed": True, **visible}
+        # A dry run keeps a connection for the whole request: the task would need a second one and might never get it.
+        value = await (_refresh(widget_id) if db.in_dry_run_scope() else asyncio.shield(refresh(widget_id)))
+        return {**value, "refreshed": True, **visible}
     if w["enabled"] and _due(w):
         refresh(widget_id)
     return {**stored_value(w), "refreshed": False, **visible}

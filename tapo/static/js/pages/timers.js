@@ -167,10 +167,13 @@ document.addEventListener('alpine:init', () => {
     reasonText(tm) {
       const key = {
         'superseded by a newer command': 'reason_newer_command',
+        'the device stays as it was before': 'reason_stays',
         'superseded by the next run of the same timer': 'reason_next_run',
         'replaced by a newer countdown': 'reason_newer_countdown',
         'replaced by the same rule': 'reason_same_rule',
         'the rule was switched off': 'reason_rule_off',
+        'overruled by another rule': 'reason_overruled',
+        'not allowed by a dependency': 'reason_dependency',
         'cancelled on the card': 'reason_card',
         'outside the time window': 'reason_window',
         'the device no longer exists': 'reason_no_device',

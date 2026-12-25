@@ -14,7 +14,7 @@ from ...config import config
 from ...errors import fail, invalid
 from ...kasa_service import service as kasa
 from ...logger import invalidate_log_level_cache, log
-from ...settings import LANGUAGES, LOG_LEVELS, get_all_settings, get_default_credentials, set_setting
+from ...settings import LANGUAGES, LOG_LEVELS, get_all_settings, get_setting, set_setting
 from ...util import clamp, to_number
 from ..common import AppJSON, is_admin, ok, password_set, read_obj
 
@@ -159,26 +159,31 @@ async def settings_patch(request: Request):
             updates[k] = str(v or "").strip()[:TEXTS[k]]
         elif k == "default_password" and v:  # never overwrite the stored password with an empty value
             updates[k] = str(v)[:TEXTS[k]]
-    before = await get_default_credentials()
-    login = tuple(updates.get(k, old) for k, old in zip(TEXTS, before or ("", ""), strict=True))
-    hubs = await _taking_over(before, login) if updates.keys() & TEXTS.keys() else []
+    hubs, others = [], []
+    if "default_password" in updates:
+        login = tuple([updates[k] if k in updates else await get_setting(k) for k in TEXTS])
+        hubs, others = await _taking_over(login)
     for k, v in updates.items():
         await set_setting(k, v)
     invalidate_log_level_cache()
     for h in hubs:
         await db.execute("UPDATE app_hubs SET username = %s, password = %s, last_polled_at = NULL WHERE id = %s", (*login, h["id"]))
         poller.forget_hub(h["id"])
-    changed = len(hubs)
-    return AppJSON({**public_settings(await get_all_settings(), True), "hubs_updated": changed})
+    return AppJSON({**public_settings(await get_all_settings(), True), "hubs_updated": len(hubs), "hubs_left": [h["name"] for h in others]})
 
 
-async def _taking_over(before: tuple[str, str] | None, login: tuple[str, str]) -> list[dict]:
-    """Every hub keeps its own copy of the login. After the password of the Tapo account was changed, those that use the
+async def _taking_over(login: tuple[str, str]) -> tuple[list[dict], list[dict]]:
+    """(connections that get the new login, connections of the same account that keep theirs for now).
+
+    Every hub keeps its own copy of the login. After the password of the Tapo account was changed, those that use the
     same account follow. It is tried first: with a typing error, or while the devices still know the old password, they
-    would all go offline. (Another e-mail is another account, meant for new devices: existing connections keep theirs.)"""
-    if not before or not all(login) or before == login or before[0] != login[0]:
-        return []
-    hubs = await db.q("SELECT id, ip, enabled FROM app_hubs WHERE username = %s AND password = %s", before)
+    would all go offline. (Another e-mail is another account, meant for new devices: existing connections keep theirs.)
+
+    Compared with what they have: some may have refused it, or not have answered, when it was saved for the first time.
+    """
+    if not all(login):
+        return [], []
+    hubs = await db.q("SELECT id, name, ip, enabled FROM app_hubs WHERE username = %s AND BINARY password <> %s ORDER BY name", login)
 
     async def accepts(h: dict) -> bool | None:
         if not h["enabled"]:
@@ -195,4 +200,5 @@ async def _taking_over(before: tuple[str, str] | None, login: tuple[str, str]) -
     answers = await asyncio.gather(*(accepts(h) for h in hubs))
     if False in answers and True not in answers:
         fail(400, "hub_auth_failed", "The device refused the Tapo e-mail or password.")
-    return [h for h, a in zip(hubs, answers, strict=True) if a or (a is None and True in answers)]
+    follow = [a or (a is None and True in answers) for a in answers]
+    return [h for h, yes in zip(hubs, follow, strict=True) if yes], [h for h, yes in zip(hubs, follow, strict=True) if not yes]

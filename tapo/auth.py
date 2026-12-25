@@ -48,20 +48,24 @@ async def is_admin_password_set() -> bool:
     return bool(await get_setting("admin_password_hash", ""))
 
 
+async def _store(salt: str, hashed: str) -> None:
+    """Both with one statement: of two changes at the same moment one has to win as a whole."""
+    await db.execute("INSERT INTO app_settings (k, v) VALUES ('admin_password_salt', %s), ('admin_password_hash', %s)"
+                     " ON DUPLICATE KEY UPDATE v = VALUES(v)", (salt, hashed))
+
+
 async def set_admin_password(plain: str) -> None:
     if not plain or len(plain) < MIN_PASSWORD_LEN:
         raise ValueError(f"Password must be at least {MIN_PASSWORD_LEN} characters long.")
     salt = secrets.token_hex(16)
     hashed = await asyncio.to_thread(_scrypt_hash, plain, salt)
-    await set_setting("admin_password_salt", salt)
-    await set_setting("admin_password_hash", hashed)
+    await _store(salt, hashed)
     # The password changed — every existing session is invalid now.
     await db.execute("DELETE FROM app_admin_sessions")
 
 
 async def clear_admin_password() -> None:
-    await set_setting("admin_password_salt", "")
-    await set_setting("admin_password_hash", "")
+    await _store("", "")
     await db.execute("DELETE FROM app_admin_sessions")
 
 

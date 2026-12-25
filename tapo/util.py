@@ -63,10 +63,10 @@ def parse_client_datetime(raw: Any) -> dt.datetime | None:
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
     try:
-        value = dt.datetime.fromisoformat(s)
-    except ValueError:
+        value = to_local_naive(dt.datetime.fromisoformat(s)).replace(microsecond=0)
+    except (ValueError, OverflowError, OSError):
         return None
-    return to_local_naive(value).replace(microsecond=0)
+    return value if value.year >= 2000 else None  # "26" typed into the field of the year is the year 26
 
 
 def iso(value: Any) -> Any:
@@ -124,16 +124,10 @@ def to_number(value: Any) -> float | None:
         return None
     if isinstance(value, bool):
         return 1.0 if value else 0.0
-    if isinstance(value, (int, float)):
-        f = float(value)
-    else:
-        s = str(value).strip()
-        if s == "":
-            return None
-        try:
-            f = float(s)
-        except ValueError:
-            return None
+    try:
+        f = float(value if isinstance(value, (int, float)) else str(value).strip() or "nan")
+    except (ValueError, OverflowError):  # not a number, or an integer with hundreds of digits
+        return None
     return f if math.isfinite(f) else None
 
 

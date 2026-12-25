@@ -40,6 +40,7 @@ class _HubHealth:
 _health: dict[int, _HubHealth] = {}
 _unavailable_children: set[str] = set()
 _commanded_at: dict[int, float] = {}  # device row → monotonic time of its last successful command
+_ends: dict[int, tuple[dt.datetime, dt.datetime | None]] = {}  # device row → last_command_at as the end of a window has set it, and before
 _placing = asyncio.Lock()             # hubs are read in parallel; new devices must not get the same free place
 _rechecks: set[int] = set()           # hubs that will be read again shortly
 RECHECK_SECS = 20
@@ -326,16 +327,30 @@ async def load_device_with_hub(device_id: int) -> dict[str, Any]:
     return d
 
 
-async def _commanded(device_id: int, at: dt.datetime | None, **columns: Any) -> None:
+async def _commanded(device_id: int, at: dt.datetime | None, is_end: bool = False, **columns: Any) -> None:
     """Remember a successful command: the changed columns and when it was meant to happen.
 
     `at` is the planned time of a timer (default: now). A timer still retrying an older command
     compares it with its own planned time and gives way (tasks._still_wanted).
+    `is_end`: nobody has decided that, see `last_decision`.
     """
     _commanded_at[device_id] = time.monotonic()
     at = at or now()
+    if is_end:
+        last = (await db.q1("SELECT last_command_at FROM app_devices WHERE id = %s", (device_id,)) or {}).get("last_command_at")
+        _ends[device_id] = (max(at, last or at), last_decision(device_id, last))
+    elif device_id in _ends:  # planned before that end, but carried out after it
+        ended_at, before = _ends[device_id]
+        _ends[device_id] = (ended_at, max(at, before or at))
     sets = [f"{k} = %s" for k in columns] + ["last_command_at = GREATEST(COALESCE(last_command_at, %s), %s)"]
     await db.execute(f"UPDATE app_devices SET {', '.join(sets)} WHERE id = %s", (*columns.values(), at, at, device_id))
+
+
+def last_decision(device_id: int, last_command_at: dt.datetime | None) -> dt.datetime | None:
+    """When somebody has decided about the device for the last time. Its last command may have been the end of "on for N
+    minutes", or a dependency that needed it: a timer that was planned before must not give way to those."""
+    ended_at, before = _ends.get(device_id, (None, None))
+    return before if last_command_at == ended_at else last_command_at
 
 
 def _recheck(hub_id: int) -> None:
@@ -351,7 +366,7 @@ def _recheck(hub_id: int) -> None:
         db.spawn(run, name=f"recheck-{hub_id}")
 
 
-async def command_set_state(device_id: int, on: bool, *, at: dt.datetime | None = None) -> None:
+async def command_set_state(device_id: int, on: bool, *, at: dt.datetime | None = None, is_end: bool = False) -> None:
     """Switch a device; with `verify_actions` the new state is read back and confirmed.
 
     Momentary devices (Tapo S200B button …) have no stable state: no verification.
@@ -376,7 +391,7 @@ async def command_set_state(device_id: int, on: bool, *, at: dt.datetime | None 
         await log("error", "cmd", f"Set FAILED to verify {name_of(d)} → {'ON' if on else 'OFF'} (actual={r.get('actual')})")
         raise DeviceCommandError(f"Verification failed: device did not switch (actual={r.get('actual')})", "not_verified")
 
-    await _commanded(device_id, at, **({} if momentary else {"state": 1 if on else 0}))
+    await _commanded(device_id, at, is_end, **({} if momentary else {"state": 1 if on else 0}))
     suffix = " (verified)" if r.get("verified") else (" (momentary)" if momentary else "")
     if r.get("simulated"):
         suffix += " [simulated]"
@@ -384,15 +399,18 @@ async def command_set_state(device_id: int, on: bool, *, at: dt.datetime | None 
 
 
 async def command_light(device_id: int, *, brightness: int | None = None, hsv: list[int] | None = None,
-                        color_temp: int | None = None, effect: str | None = None) -> None:
+                        color_temp: int | None = None, effect: str | None = None, only_lit: bool = False) -> None:
+    """Set the light of a lamp and switch it on, or (`only_lit`) leave it alone when it is off by now."""
     d = await load_device_with_hub(device_id)
     try:
-        r = await service.set_light(d["hub_ip"], d["hub_user"], d["hub_pass"], d["device_id"],
-                                    brightness=brightness, hsv=hsv, color_temp=color_temp, effect=effect)
+        r = await service.set_light(d["hub_ip"], d["hub_user"], d["hub_pass"], d["device_id"], brightness=brightness, hsv=hsv,
+                                    color_temp=color_temp, effect=effect, only_lit=only_lit)
     except Exception as e:
         if getattr(e, "auto_on", False):
             await _commanded(device_id, None, state=1)
         raise
+    if r.get("unlit"):
+        return
     columns: dict[str, Any] = {}
     if brightness is not None:
         columns["brightness"] = brightness

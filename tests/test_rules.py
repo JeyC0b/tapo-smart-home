@@ -2,16 +2,19 @@
 
 import asyncio
 import datetime as dt
+from math import inf
 
 import pytest
 
 from tapo import rules
 from tapo.rules import (
+    LATE_SECS,
     Claim,
     LightClaim,
     _keeps_running,
     _outshone,
     _reversal,
+    _takes_back,
     chain_claims,
     chain_has_work,
     eval_conditions,
@@ -102,9 +105,9 @@ def test_chain_claims_and_idle_chains(monkeypatch):
     monkeypatch.setattr(rules, "_claims", {})
     steps = [{"kind": "on", "target_device_id": 1}, {"kind": "wait", "duration_seconds": 60},
              {"kind": "off", "target_device_id": 1}, {"kind": "on", "target_device_id": 2}]
-    assert chain_claims(steps, final=False) == {1: 1}
-    assert chain_claims(steps, final=True) == {1: 0, 2: 1}
     rule = {"id": 1, "priority": 0}
+    assert chain_claims(rule, steps, final=False) == {1: (1, inf)}
+    assert chain_claims(rule, steps, final=True) == {2: (1, inf)}       # 1 was only switched on for a minute
     assert chain_has_work(rule, steps, {1: on(1), 2: on(1)})            # it will switch 1 off after the wait
     only_on = [steps[0], steps[3]]
     assert not chain_has_work(rule, only_on, {1: on(1), 2: on(1)})      # everything is as wanted
@@ -117,10 +120,10 @@ def step(kind, target=None, seconds=None):
 
 def test_a_later_step_that_switches_back_is_known_in_advance():
     pump = [step("on", 1), step("wait", None, 60), step("on", 2), step("wait", None, 30), step("off", 1)]
-    assert _reversal(pump, 0) == ("off", 90)
+    assert _reversal(pump, 0) == ("off", 90, 4)
     assert _reversal(pump, 2) is None and _reversal(pump, 4) is None
-    assert _reversal([step("off", 1), step("wait", None, 5), step("set_brightness", 1)], 0) == ("on", 5)
-    assert _reversal([step("set_brightness", 1), step("on", 1), step("off", 1)], 0) == ("off", 0)
+    assert _reversal([step("off", 1), step("wait", None, 5), step("set_brightness", 1)], 0) == ("on", 5, 2)
+    assert _reversal([step("set_brightness", 1), step("on", 1), step("off", 1)], 0) == ("off", 0, 2)
     # not a lasting state: the timer of "on for" takes care of itself
     assert _reversal([step("off", 1), step("wait", None, 5), step("on_for", 1, 60)], 0) is None
     assert _reversal([step("on_for", 1, 60), step("off", 1)], 0) is None
@@ -137,16 +140,45 @@ def test_on_for_n_minutes_and_the_pause_between_runs():
 
 def test_a_step_claims_nothing_once_its_time_is_up():
     steps = [step("on_for", 1, 300), step("wait", None, 300), step("on_for", 2, 300), step("on", 3)]
-    assert chain_claims(steps, True, 100) == {1: 1, 2: 1, 3: 1}
-    assert chain_claims(steps, True, 400) == {2: 1, 3: 1}
-    assert chain_claims(steps, True, 700) == {3: 1}
+    assert chain_claims({}, steps, True, 100) == {1: (1, 200), 2: (1, 500), 3: (1, inf)}
+    assert chain_claims({}, steps, True, 400) == {2: (1, 200), 3: (1, inf)}
+    assert chain_claims({}, steps, True, 700) == {3: (1, inf)}
+
+
+def test_an_idle_rule_claims_what_it_leaves_behind():
+    lamp = [step("set_brightness", 1), step("on_for", 1, 300)]
+    assert chain_claims({"cooldown_minutes": 60}, lamp, True, inf) == {}       # five minutes of every hour: nothing
+    assert chain_claims({"cooldown_minutes": 0}, lamp, True, inf) == {1: (1, 300 + LATE_SECS)}  # it starts again at every evaluation
+
+
+def test_a_light_setting_after_on_for_belongs_to_its_time():
+    light, minutes = step("set_brightness", 1), step("on_for", 1, 300)
+    assert _reversal([light, minutes, light], 0) == ("off", 300, 1) and _reversal([light, minutes, light], 2) is None
+    assert chain_claims({}, [minutes, step("wait", None, 600), light], True, 700) == {}
+    assert chain_claims({}, [step("off", 1), step("wait", None, 600), light], True, 700) == {}             # as it was before
+    assert chain_claims({}, [minutes, step("off", 1), light, step("on", 2)], True, inf) == {1: (1, inf), 2: (1, inf)}  # that one switches it on
+
+
+def test_a_step_that_takes_back_an_earlier_one_is_only_its_end():
+    pump = [step("on", 1), step("wait", None, 60), step("off", 1), step("wait", None, 60), step("on", 1)]
+    assert [_takes_back(pump, i) for i in (0, 2, 4)] == [False, True, False]
+    assert chain_claims({}, pump, final=True) == {1: (1, inf)}
+    assert _takes_back([step("set_brightness", 1), step("off", 1)], 1)
+    assert not _takes_back([step("off", 1), step("on", 2)], 1)
+    assert not _takes_back([step("toggle", 1), step("off", 1)], 1)  # nobody knows what it takes back
+    assert not _takes_back([step("off", 1), step("on_for", 1, 60)], 1)  # that one has a time of its own
+    no_effect = {**step("set_effect", 1), "action_value": '{"effect": "Off"}'}
+    assert _takes_back([no_effect, step("on", 1), step("off", 1)], 2)
 
 
 def test_two_rules_never_take_turns_at_one_lamp(monkeypatch):
     night = LightClaim(2, 5, {"brightness"}, "#2 night")
     monkeypatch.setattr(rules, "_lights", {7: [night, LightClaim(1, 0, {"brightness"}, "#1 evening")]})
+    monkeypatch.setattr(rules, "_claims", {7: [Claim(2, 5, 1, "#2 night"), Claim(1, 0, 1, "#1 evening")]})
     evening, dim = {"id": 1, "priority": 0}, step("set_brightness", 7)
     assert _outshone(evening, dim) == "#2 night"
     assert _outshone({"id": 2, "priority": 5}, dim) is None
     assert _outshone(evening, step("set_temp", 7)) is None                               # another property
     assert _outshone({"id": 3, "priority": 5}, step("set_color", 7)) == "#2 night"       # same priority: the older rule
+    monkeypatch.setattr(rules, "_claims", {7: [Claim(2, 5, 0, "#2 night")]})
+    assert _outshone(evening, dim) is None                                               # it does not want the lamp on now

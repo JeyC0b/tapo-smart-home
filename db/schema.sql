@@ -173,6 +173,7 @@ CREATE TABLE IF NOT EXISTS app_scheduled_tasks (
   retry_at                  DATETIME NULL,
   retry_targets             JSON NULL,
   is_revert                 TINYINT(1) NOT NULL DEFAULT 0,
+  base_state                TINYINT NULL,             -- switch-backs: state before the first of the times that overlap
   next_created              TINYINT(1) NOT NULL DEFAULT 0,
   note                      VARCHAR(255) NULL,
   repeat_kind               ENUM('once','minutely','hourly','daily','weekly','monthly')

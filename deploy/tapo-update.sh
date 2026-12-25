@@ -18,11 +18,14 @@ set -euo pipefail
 
 T=${TAPO_DIR:-/data/app/tapo}
 UNIT=tapo.service
-PORT=$(sed -nE "s/^[[:space:]]*PORT=[\"']?([0-9]+).*/\1/p" "$T/tapo.env" 2> /dev/null | tail -n 1 || true)
-URL=http://127.0.0.1:${PORT:-3000}/healthz  # 200 only when the app reaches its database
+setting() { sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]\"']*([^[:space:]\"']+).*/\1/p" "$T/tapo.env" 2> /dev/null | tail -n 1 || true; }
+PORT=$(setting PORT)
+ADDR=$(setting HOST) # the app listens on this address only
+case ${ADDR:-0.0.0.0} in 0.0.0.0) ADDR=127.0.0.1 ;; ::) ADDR=[::1] ;; *:*) ADDR=[$ADDR] ;; esac
+URL=http://$ADDR:${PORT:-3000}/healthz # 200 only when the app reaches its database
 TEST_PORT=3999
 
-say() { printf '%s %s\n' "$(date +%T)" "$*"; }
+say() { printf '%s %s\n' "$(date +%T)" "$*" || true; }
 trap 'say "tapo-update.sh failed at line $LINENO: check $T and systemctl status $UNIT (--rollback switches back)"' ERR
 
 answers() { # answers <url> <seconds>
@@ -35,6 +38,7 @@ answers() { # answers <url> <seconds>
 }
 
 switch_back() { # put app.prev/ (and venv.prev/) back and start the unit
+	trap '' PIPE HUP
 	systemctl stop "$UNIT" || true
 	rm -rf "$T/app.failed" "$T/venv.failed"
 	mv "$T/app" "$T/app.failed"
@@ -137,6 +141,7 @@ if [ "$started" != 1 ]; then
 fi
 
 say "switching $UNIT to $LABEL"
+trap '' PIPE HUP # from here on the script goes on when the ssh connection ends: switching back must not depend on a listener
 systemctl stop "$UNIT"
 rm -rf "$T/app.prev" "$T/venv.prev"
 mv "$T/app" "$T/app.prev"
@@ -145,7 +150,7 @@ if [ -d "$T/venv.new" ]; then
 	mv "$T/venv" "$T/venv.prev"
 	mv "$T/venv.new" "$T/venv"
 fi
-systemctl start "$UNIT"
+systemctl start "$UNIT" || true # if that fails, the app does not answer either
 if ! answers "$URL" 60; then
 	journalctl -u "$UNIT" -n 30 --no-pager -o cat || true
 	say "The new version does not answer: switching back."
