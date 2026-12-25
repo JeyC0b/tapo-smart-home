@@ -8,10 +8,11 @@ from typing import Any
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ..errors import invalid
+from ..errors import bad_request, invalid
 from ..util import dumps, to_number
 
 MAX_ID = 2**31 - 1
+MAX_BODY = 1_000_000  # bytes, far more than the pages ever send: anybody in the network may send a request
 
 
 class AppJSON(JSONResponse):
@@ -27,10 +28,14 @@ def ok(content: Any = None, status: int = 200) -> AppJSON:
 
 async def read_json(request: Request, default: Any = None) -> Any:
     """Request body as JSON; `default` ({} unless given) when it is missing or invalid."""
+    raw = bytearray()
+    async for part in request.stream():
+        raw += part
+        if len(raw) > MAX_BODY:
+            bad_request("The request is too large.", status=413)
     try:
-        raw = await request.body()
         return json.loads(raw) if raw else ({} if default is None else default)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return {} if default is None else default
 
 

@@ -77,10 +77,11 @@ document.addEventListener('alpine:init', () => {
       const r = await api.patch('/api/settings', body);
       this.saving = false;
       if (!r.ok) { toast.error(r.error); return; }
-      const { hubs_updated: hubs, ...stored } = r.data;
+      const { hubs_updated: hubs, hubs_left: left, ...stored } = r.data;
       this.s = stored;
       this.newPassword = '';
       if (hubs) toast.info(t('settings.hubs_updated', { n: hubs }));
+      if (left.length) toast.error(t('settings.hubs_left', { names: left.join(', ') }));
       if (stored.default_language !== APP.lang) { setLang(stored.default_language); return; }  // reloads the page
       this.saved = true;
       setTimeout(() => { this.saved = false; }, 2000);

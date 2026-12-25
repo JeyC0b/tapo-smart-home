@@ -151,8 +151,9 @@ class AccessMiddleware:
             if m:
                 try:
                     row = await db.q1("SELECT guest_control FROM app_devices WHERE id = %s", (int(m.group(1)),))
-                except Exception:  # noqa: BLE001
-                    row = None
+                except Exception as e:  # noqa: BLE001 - fail closed, like above: it may be locked
+                    _log.error("lock check failed: %s", e)
+                    return AppJSON({"message": "Internal server error.", "code": "internal"}, status_code=503)
                 if row and row.get("guest_control") == 0:
                     return AppJSON({"message": "This device is locked — only the administrator can control it.",
                                     "code": "device_locked"}, status_code=403)
