@@ -82,7 +82,7 @@ def _set_password(args: argparse.Namespace) -> int:
         try:
             if args.clear:
                 await auth.clear_admin_password()
-                print("Administrator password removed — the dashboard is open until a new one is set.")
+                print("Administrator password removed: the dashboard is open until a new one is set.")
                 return 0
             pw = getpass.getpass("New administrator password: ")
             if pw != getpass.getpass("Repeat: "):
@@ -101,6 +101,10 @@ def _set_password(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Redirected output has the encoding of the system, which is cp1250 on a Czech Windows. A character that it does
+    # not know, for example in the name of a device, is escaped (\u2713) like on stderr instead of ending the command.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(prog="python -m tapo", description="Tapo smart-home dashboard")
     sub = parser.add_subparsers(dest="cmd")
 

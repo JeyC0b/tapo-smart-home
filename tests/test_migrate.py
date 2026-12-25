@@ -1,7 +1,14 @@
-"""Migration runner: statement splitting and the "never drop an ENUM value" guard."""
+"""Migration runner: statement splitting, the "never drop an ENUM value" guard, output that cannot be written."""
 
+import io
 import re
+import sys
+from contextlib import nullcontext
 
+import pytest
+
+from tapo import migrate
+from tapo.__main__ import main
 from tapo.migrate import _ENUM_MODIFY, _enum_values, migration_files, never_narrow_enum, statements
 
 WIDGET_KINDS_NOW = "enum('device','sensor','http','label','spacer','group','line','chart')"
@@ -96,3 +103,62 @@ def test_no_migration_file_drops_an_enum_value_of_the_schema():
 
 def test_bare_comment_line_does_not_hide_the_statement():
     assert statements("--\n-- text\nALTER TABLE t ADD COLUMN a INT;\n--") == ["ALTER TABLE t ADD COLUMN a INT"]
+
+
+# ---------------------------------------------------------------- the command and its output
+SCHEMA = "CREATE TABLE a (name TEXT)"
+MIGRATIONS = {"v2_mark.sql": "INSERT INTO a VALUES ('✓ done')", "v10_last.sql": "INSERT INTO a VALUES ('last')"}
+
+
+@pytest.fixture
+def executed(tmp_path, monkeypatch):
+    """Three small files to migrate. Returns the statements that have reached the database."""
+    (tmp_path / "db" / "migrations").mkdir(parents=True)
+    (tmp_path / "db" / "schema.sql").write_text(SCHEMA + ";", encoding="utf-8")
+    for name, sql in MIGRATIONS.items():
+        (tmp_path / "db" / "migrations" / name).write_text(sql + ";", encoding="utf-8")
+    done = []
+
+    class Database:
+        def cursor(self):
+            return nullcontext(self)
+
+        def execute(self, sql, args=None):
+            done.append(sql)
+
+        def fetchone(self):
+            return ("11.8.3-MariaDB",)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(migrate, "ROOT", tmp_path)
+    monkeypatch.setattr(migrate.pymysql, "connect", lambda **_: Database())
+    return done
+
+
+class ClosedPipe(io.StringIO):
+    def write(self, s):
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+def test_migrate_finishes_when_its_output_has_no_check_mark(executed, monkeypatch):
+    """Output redirected on Windows is cp1250: the command ended after the first file, with the rest undone."""
+    out = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(out, encoding="cp1250", write_through=True))
+    assert main(["migrate"]) == 0
+    assert executed[1:] == [SCHEMA, *MIGRATIONS.values()]
+    assert re.findall(r"^ok .*?(\w+\.sql): 1/1 statements\r?$", out.getvalue().decode("cp1250"), re.MULTILINE) == ["schema.sql", *MIGRATIONS]
+
+    # A dry run prints the statements themselves, with whatever is in them.
+    assert main(["migrate", "--dry-run"]) == 0
+    assert "INSERT INTO a VALUES ('\\u2713 done');" in out.getvalue().decode("cp1250")
+    assert "INSERT INTO a VALUES ('last');" in out.getvalue().decode("cp1250")
+
+
+def test_migrate_finishes_when_nobody_takes_its_output(executed, monkeypatch):
+    """`migrate | head -1`, or a connection that is lost during an update."""
+    monkeypatch.setattr(sys, "stdout", ClosedPipe())
+    monkeypatch.setattr(sys, "stderr", ClosedPipe())
+    assert main(["migrate"]) == 0
+    assert executed[1:] == [SCHEMA, *MIGRATIONS.values()]
