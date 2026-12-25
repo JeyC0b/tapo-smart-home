@@ -10,7 +10,8 @@
 #
 # Steps: unpack the tar into app.new/; build a new virtualenv only when requirements.txt changed;
 # when db/ changed, print the migration SQL and stop, or with --migrate back up the database and
-# migrate (migrations run before the switch, so they must keep the running version working); start
+# migrate (a SQLite file is copied and brought up to date without asking; both happen before the
+# switch, so they must keep the running version working); start
 # the new version in a dry-run sandbox on port 3999; then stop tapo.service, keep the running
 # version as app.prev/ (venv.prev/), switch and start. When the new version does not answer within
 # 60 s, the previous one is put back automatically.
@@ -23,6 +24,8 @@ PORT=$(setting PORT)
 ADDR=$(setting HOST) # the app listens on this address only
 case ${ADDR:-0.0.0.0} in 0.0.0.0) ADDR=127.0.0.1 ;; ::) ADDR=[::1] ;; *:*) ADDR=[$ADDR] ;; esac
 URL=http://$ADDR:${PORT:-3000}/healthz # 200 only when the app reaches its database
+ENGINE=$(setting DB_ENGINE)
+ENGINE=${ENGINE,,} # sqlite; MariaDB otherwise
 TEST_PORT=3999
 
 say() { printf '%s %s\n' "$(date +%T)" "$*" || true; }
@@ -96,10 +99,13 @@ fi
 
 # the same sandbox as tapo.service
 SANDBOX=(--uid=tapo --gid=tapo -p EnvironmentFile="$T/tapo.env" -p WorkingDirectory="$T/app.new"
-	-p PrivateTmp=yes -p ProtectSystem=strict -p ProtectHome=yes -p NoNewPrivileges=yes
+	-p PrivateTmp=yes -p ProtectSystem=strict -p ReadWritePaths="-$T/data" -p ProtectHome=yes -p NoNewPrivileges=yes
 	-E PYTHONDONTWRITEBYTECODE=1)
 
-if ! diff -rq -x "*.md" "$T/app/db" "$T/app.new/db" > /dev/null 2>&1; then
+if [ "$ENGINE" = sqlite ]; then
+	# Adds what is missing in the file, if anything, after making a copy: nothing to confirm.
+	systemd-run --quiet --wait --pipe --collect "${SANDBOX[@]}" "$PY" -m tapo migrate
+elif ! diff -rq -x "*.md" -x sqlite "$T/app/db" "$T/app.new/db" > /dev/null 2>&1; then
 	if [ "$MIGRATE" != --migrate ]; then
 		systemd-run --quiet --wait --pipe --collect "${SANDBOX[@]}" "$PY" -m tapo migrate --dry-run | tail -n 60
 		rm -rf "$T/app.new" "$T/venv.new"

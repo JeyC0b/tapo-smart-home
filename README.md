@@ -3,10 +3,10 @@
 # Tapo Smart Home
 
 **All your TP-Link Tapo and Kasa devices on one page, with rules, timers and charts.**<br>
-It runs on your own server and talks to the devices directly over your home network.
+It runs at home, on a Raspberry Pi or any computer that stays on, and talks to the devices directly.
 
 ![Python 3.11 or newer](https://img.shields.io/badge/python-3.11%2B-3776ab)
-![MariaDB 10.6 or newer](https://img.shields.io/badge/MariaDB-10.6%2B-003545)
+![Database: SQLite or MariaDB](https://img.shields.io/badge/database-SQLite%20%7C%20MariaDB-003545)
 ![Interface in English and Czech](https://img.shields.io/badge/interface-English%20%7C%20%C4%8Ce%C5%A1tina-2563eb)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
 
@@ -21,6 +21,7 @@ It runs on your own server and talks to the devices directly over your home netw
 - **Timers.** Once, every weekday or every few hours, "on for 45 minutes", or at random times while you are away.
 - **Charts.** Temperature, humidity, power and switching, from the last 6 hours to a whole year.
 - **Made to share.** Everybody at home opens the page and uses it, without an app or an account. Rules, timers and settings need the administrator password.
+- **Installed in minutes.** Python is all it needs. The data is kept in one file, or on your MariaDB server if you prefer that.
 
 The pictures on this page show an invented demo home.
 
@@ -94,40 +95,35 @@ This is what the family sees, without signing in: the dashboard, where they can 
 
 ### What you need
 
-- **A computer that is always on** and in the same network as the devices. The commands below are for Linux. The app also runs on Windows, where `.venv\Scripts\python` takes the place of `.venv/bin/python`.
-- **Python 3.11** or newer and **MariaDB 10.6** or newer (MySQL does not work).
+- **A computer that is always on** and in the same network as the devices. The commands below are for Linux and macOS, and it also runs on [Windows](docs/deployment.md#windows).
+- **Python 3.11** or newer. There is no database to install.
 - **Your devices, set up in the Tapo or Kasa app,** and the e-mail address and password of that account. The devices themselves ask for them; the app never contacts the servers of TP-Link.
 
 It controls plugs, power strips, wall switches, dimmers, bulbs, light strips and fans, and reads the sensors of a hub: temperature and humidity, motion, doors and windows, water leaks. The models are those that [python-kasa supports](https://github.com/python-kasa/python-kasa/blob/master/SUPPORTED.md), except for cameras, doorbells and vacuum cleaners.
 
 ### Install
 
-Create a database and a user for the app (for example in `sudo mariadb`):
-
-```sql
-CREATE DATABASE tapo CHARACTER SET utf8mb4;
-CREATE USER 'tapo'@'localhost' IDENTIFIED BY 'a-strong-password';
-GRANT ALL PRIVILEGES ON tapo.* TO 'tapo'@'localhost';
-```
-
-Download the app and its packages:
-
 ```bash
 git clone https://github.com/JeyC0b/tapo-smart-home.git
 cd tapo-smart-home
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-cp .env.example .env
+python3 install.py
 ```
 
-Enter the password of the database user as `DB_PASSWORD` in `.env`. Then create the tables and start the app:
+This puts the packages into the folder `.venv` and asks which database to use. The app does the same with both:
+
+| | SQLite (recommended) | MariaDB |
+|---|---|---|
+| You have to install | nothing | a server, version 10.6 or newer (MySQL does not work) |
+| The data is | in one file, `data/tapo.db` | on that server |
+| Right for you if | you just want to use the app | you run such a server already and want the data there |
+
+Now start the app:
 
 ```bash
-.venv/bin/python -m tapo migrate
 .venv/bin/python -m tapo serve
 ```
 
-It now runs on <http://localhost:3000>, and for the other devices in your network on port 3000 of this computer.
+It runs on <http://localhost:3000>, and for the other devices in your network on port 3000 of this computer.
 
 ### First steps in the browser
 
@@ -138,10 +134,35 @@ It now runs on <http://localhost:3000>, and for the other devices in your networ
 
 <img src="docs/images/scan.png" width="600" alt="The network scan has found a hub, a plug and a bulb, each with a button to add it">
 
+### Keep it running
+
+Stop the app in the terminal with Ctrl+C, and let Linux start it together with the computer:
+
+```bash
+.venv/bin/python -m tapo service | sudo tee /etc/systemd/system/tapo.service
+sudo systemctl enable --now tapo
+```
+
+Update to a new version:
+
+```bash
+git pull
+python3 install.py
+sudo systemctl restart tapo
+```
+
+Copy the SQLite database to `data/backups`, also while the app is running:
+
+```bash
+.venv/bin/python -m tapo backup
+```
+
+[Running it on a server](docs/deployment.md) has more on this, and on Windows, MariaDB and HTTPS.
+
 ## Good to know
 
 - **A rule reacts at the next reading.** The app asks the devices for their state, every 3 minutes unless you change it and every 30 seconds at best. That is right for heating, fans and dehumidifiers, but too slow for a light that should come on as you walk in.
-- **Timers follow the clock of the server.** Set its time zone (`timedatectl set-timezone Europe/Berlin`). MariaDB has to use the same one, and normally does.
+- **Timers follow the clock of the server.** Set its time zone (`timedatectl set-timezone Europe/Berlin`). A MariaDB server has to use the same one, and normally does.
 - **Run the app only once per database.** Two of them would read and switch every device twice.
 - **A new device refuses to connect?** In the Tapo app, try to turn on *Third-Party Compatibility* in *Tapo Lab*, as python-kasa recommends.
 - **Keep it at home.** Everybody who can open the page sees the dashboard and can use the devices that you have not locked. From outside, use a VPN. The login of your Tapo account is stored in the database in readable form, because the devices ask for it, so keep the database and its backups to yourself.
@@ -149,7 +170,7 @@ It now runs on <http://localhost:3000>, and for the other devices in your networ
 ## Documentation
 
 - **Rules, timers and charts:** [docs/automation.md](docs/automation.md) explains who wins when several things want different states, what becomes of times that overlap, and what happens when a device does not answer.
-- **Production deployment:** [docs/deployment.md](docs/deployment.md) describes the setup with systemd and HTTPS, updates with one command that go back by themselves when the new version does not start, and the upgrade from version 1.x.
+- **Running it on a server:** [docs/deployment.md](docs/deployment.md) covers starting with the computer, backups, SQLite and MariaDB, HTTPS, updates that go back by themselves when the new version does not start, and the upgrade from version 1.x.
 - **Development:** [docs/development.md](docs/development.md) shows how the app is built, how to try it safely, and how to run the tests.
 
 ## License
