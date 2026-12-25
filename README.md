@@ -127,15 +127,23 @@ When several things want a device to be in different states:
 2. Then the rule with the **higher priority**, and with the same priority **ON wins over OFF**. A rule
    that pauses between two runs (cooldown), or whose steps are still running, keeps its claim.
 3. The **newest command wins** over timers: a timer that is still retrying an older command gives up
-   when somebody, a rule or another timer has switched the device since.
+   when somebody, a rule or another timer has switched the device since. A plain "on" or "off", by hand,
+   by a timer or by a rule, also ends whatever was only on or off for some minutes at that moment.
 
 A condition whose device is offline, or whose HTTP source fails for more than 15 minutes past its cache
 time, is left out and the others decide. Two rules that set the brightness (or the colour) of the same
 lamp do not take turns: the one with the higher priority does it, then the older one.
 
-"On for N minutes" starts again for as long as the rule stays true, unless its pause is longer than N:
-"on for 5 minutes, pause 60" runs for five minutes of every hour. "Toggle" acts once, when the
-conditions become true.
+"On for N minutes" starts again for as long as the rule stays true, unless its pause is longer than N
+or the rule contains a wait: "on for 5 minutes, pause 60" runs for five minutes of every hour. "Toggle"
+acts once, when the conditions become true.
+
+"On, wait N minutes, off" is much the same as "on for N minutes". When several of them overlap, from rules
+or timers, the device goes off when the last one ends, and it stays on when another rule wants it on. When
+"on for an hour" and "off for an hour" overlap, it is in the end where it was before the first of them. A rule
+that is not true any more still has its time, but only against rules with a lower priority. (A device that
+is on already, and not only for some minutes, is left alone by "on for N minutes" of a rule. A light setting
+after "on for N minutes" of the same lamp changes it while it is on, but never switches it on.)
 
 Steps with waits ("pump on, wait 10 minutes, pump off") run in the memory of the app, but what a later
 step reverses is stored as a timer first. The pump is switched off also when the app restarts, the
