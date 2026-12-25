@@ -62,23 +62,25 @@
   const f1 = n => (Math.round(n * 10) / 10).toString();
 
   // ------------------------------------------------------------------ scales
+  /** A round step that fits about `count` times into `span`, and the decimals that write its multiples exactly. */
   function niceStep(span, count) {
     const raw = span / Math.max(1, count);
-    const mag = Math.pow(10, Math.floor(Math.log10(raw)));
-    const n = raw / mag;
-    return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * mag;
+    const exp = Math.floor(Math.log10(raw));
+    const n = raw / 10 ** exp;
+    // 2.5 takes one decimal more than its power of ten, 10 one less.
+    const [size, more] = n <= 1 ? [1, 0] : n <= 2 ? [2, 0] : n <= 2.5 ? [2.5, 1] : n <= 5 ? [5, 0] : [10, -1];
+    return { step: size * 10 ** exp, decimals: Math.max(0, more - exp) };
   }
 
   /** A "nice" axis covering [lo, hi] in about `count` steps. */
   function yAxis(lo, hi, count) {
     if (!isFinite(lo) || !isFinite(hi)) { lo = 0; hi = 1; }
     if (hi - lo < 1e-9) { const pad = Math.max(Math.abs(lo) * 0.05, 0.5); lo -= pad; hi += pad; }
-    const step = niceStep(hi - lo, count);
+    const { step, decimals } = niceStep(hi - lo, count);
     const start = Math.floor(lo / step + 1e-9) * step;
     const end = Math.ceil(hi / step - 1e-9) * step;
     const ticks = [];
     for (let v = start; v <= end + step / 2; v += step) ticks.push(Math.abs(v) < step / 1e6 ? 0 : v);
-    const decimals = Math.max(0, Math.min(6, -Math.floor(Math.log10(step) + 1e-9)));
     return { lo: start, hi: end, ticks, decimals };
   }
 

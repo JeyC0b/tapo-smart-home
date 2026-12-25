@@ -52,6 +52,8 @@ TAPO_DRY_RUN=1 .venv/bin/python -m tapo serve
 
 `tests/test_engine.py` runs rules, timers and the scheduler together in a simulated home. Its clock is virtual, so a day takes about a second.
 
+`tests/test_chart.py` runs the chart script in Node.js and is skipped where that is not installed.
+
 ## Building the CSS
 
 `tapo/static/css/app.css` is built with Tailwind CSS from [`frontend/app.css`](../frontend/app.css). You need Node.js only when a template or script uses a new utility class:
