@@ -1,15 +1,15 @@
-"""Transactions that the database undoes because of a concurrent one."""
+"""MariaDB: transactions that the server undoes because of a concurrent one."""
 
 import asyncio
 
 import pymysql
 import pytest
 
-from tapo import db
+from tapo import db_mariadb
 
 
 def run_tx(monkeypatch, *errors):
-    """db.tx with a transaction that fails with `errors` first → (result, number of attempts)."""
+    """db_mariadb.tx with a transaction that fails with `errors` first → (result, number of attempts)."""
     left, attempts = list(errors), []
 
     async def once(fn):
@@ -24,9 +24,9 @@ def run_tx(monkeypatch, *errors):
     async def fn(_):
         return "done"
 
-    monkeypatch.setattr(db, "_tx_once", once)
-    monkeypatch.setattr(db.asyncio, "sleep", no_wait)
-    return asyncio.run(db.tx(fn)), len(attempts)
+    monkeypatch.setattr(db_mariadb, "_tx_once", once)
+    monkeypatch.setattr(db_mariadb.asyncio, "sleep", no_wait)
+    return asyncio.run(db_mariadb.tx(fn)), len(attempts)
 
 
 def test_a_conflict_is_repeated(monkeypatch):

@@ -1021,7 +1021,7 @@ def test_vacation_mode_keeps_its_number_of_runs_and_the_brightness(monkeypatch, 
     lamp.brightness, dead.reachable = 100, False
     home.db.run("UPDATE app_devices SET brightness = 100")
     home.run(8, (0, lambda: home.timer(["lamp", "dead"], "on", vacation_dim_chance=60, **VACATION)))
-    runs = [r for r in home.db.run("SELECT * FROM app_scheduled_tasks WHERE is_revert = 0") if r["attempt_count"] and r["run_at"] < "2026-12-24 13"]
+    runs = [r for r in home.db.run("SELECT * FROM app_scheduled_tasks WHERE is_revert = 0") if r["attempt_count"] and str(r["run_at"]) < "2026-12-24 13"]
     assert len(runs) == 4 and lamp.state == 0 and lamp.brightness == 100
 
 
