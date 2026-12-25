@@ -61,13 +61,14 @@
     <div x-show="error" class="absolute inset-0 flex items-center justify-center p-2 text-center text-xs text-rose-500" x-text="error"></div>
   </div>
 
-  {# legend: current value, min and max of the shown period #}
+  {# legend: current value, min and max of the shown period. `truncate` cuts at the padding box: the padding leaves
+     room for the tails of g, y, p and for accents, the negative margin keeps the lines as low as they are. #}
   <div x-show="(showStats || series.length > 1) && data && !isEmpty" class="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] leading-tight">
     <template x-for="(st, i) in stats" :key="i">
       <div class="flex min-w-0 flex-wrap items-center gap-x-1">
         <span class="flex min-w-0 items-center gap-1">
           <span class="inline-block h-2 w-2 shrink-0 rounded-full" :style="'background:' + st.color"></span>
-          <span class="truncate text-slate-500 dark:text-slate-400" x-text="st.label"></span>
+          <span class="-my-0.5 truncate py-0.5 text-slate-500 dark:text-slate-400" x-text="st.label"></span>
         </span>
         <span x-show="showStats && st.lastText" class="whitespace-nowrap tabular-nums" :class="st.old ? 'text-slate-400' : 'font-semibold'" :title="st.lastTitle" x-text="st.lastText"></span>
         <span x-show="showStats && st.minText" class="whitespace-nowrap text-sky-600 tabular-nums dark:text-sky-400" :title="t('chart.min')" x-text="st.minText"></span>

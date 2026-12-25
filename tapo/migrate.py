@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import re
 import sys
+from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import pymysql
 
@@ -88,6 +89,12 @@ def migration_files(only: str | None = None) -> list[Path]:
     return files
 
 
+def _say(text: str, stream: TextIO | None = None) -> None:
+    """Print a line. Output that nobody takes any more (a closed pipe, a full disk) must not end a migration halfway."""
+    with suppress(OSError):
+        print(text, file=stream)
+
+
 def run(only: str | None = None, dry_run: bool = False) -> int:
     """Apply the schema and the migrations; with dry_run only print what would be executed."""
     conn = pymysql.connect(
@@ -100,8 +107,8 @@ def run(only: str | None = None, dry_run: bool = False) -> int:
             cur.execute("SELECT VERSION()")
             version = str(cur.fetchone()[0])
         if "mariadb" not in version.lower():
-            print(f"Warning: this is not MariaDB ({version}). The migrations use MariaDB syntax "
-                  "(ADD COLUMN IF NOT EXISTS) and will partly fail.", file=sys.stderr)
+            _say(f"Warning: this is not MariaDB ({version}). The migrations use MariaDB syntax "
+                 "(ADD COLUMN IF NOT EXISTS) and will partly fail.", sys.stderr)
         for file in migration_files(only):
             rel = file.relative_to(ROOT)
             stmts = statements(file.read_text(encoding="utf-8"))
@@ -111,9 +118,9 @@ def run(only: str | None = None, dry_run: bool = False) -> int:
                     try:
                         stmt, kept = never_narrow_enum(cur, stmt)
                         if kept:
-                            print(f"  {rel}: keeping the existing ENUM value(s) {kept}")
+                            _say(f"  {rel}: keeping the existing ENUM value(s) {kept}")
                         if dry_run:
-                            print(f"-- {rel}\n{stmt};\n")
+                            _say(f"-- {rel}\n{stmt};\n")
                         else:
                             cur.execute(stmt)
                         ok += 1
@@ -123,13 +130,13 @@ def run(only: str | None = None, dry_run: bool = False) -> int:
                             ok += 1
                             continue
                         failed += 1
-                        print(f"✗ {rel}: {code} {e.args[1] if len(e.args) > 1 else e}\n  {stmt[:160]}",
-                              file=sys.stderr)
-            print(f"{'•' if failed else '✓'} {rel} — {ok}/{len(stmts)} statements")
+                        _say(f"FAILED {rel}: {code} {e.args[1] if len(e.args) > 1 else e}\n  {stmt[:160]}", sys.stderr)
+            # Words instead of a check mark, which most encodings of a redirected output on Windows do not have.
+            _say(f"{'ok' if ok == len(stmts) else 'FAILED'} {rel}: {ok}/{len(stmts)} statements")
     finally:
         conn.close()
     if failed:
-        print(f"\n{failed} statement(s) failed.", file=sys.stderr)
+        _say(f"\n{failed} statement(s) failed.", sys.stderr)
         return 1
-    print("\nDry run: nothing was executed." if dry_run else "\nDatabase is up to date.")
+    _say("\nDry run: nothing was executed." if dry_run else "\nDatabase is up to date.")
     return 0
