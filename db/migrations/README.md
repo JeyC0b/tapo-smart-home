@@ -1,5 +1,7 @@
 # Database migrations
 
+These are for MariaDB. A SQLite file is brought up to date from `db/sqlite/schema.sql` whenever the app starts.
+
 `python -m tapo migrate` applies `db/schema.sql` (fresh installs) and then every
 `v*.sql` file here in version order, **every time it runs**. There is no bookkeeping
 table, so each file must be safe to re-run:

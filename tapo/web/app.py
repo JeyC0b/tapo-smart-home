@@ -55,7 +55,7 @@ async def lifespan(app: FastAPI):
         _log.warning("TAPO_SIMULATE_DEVICES=1 — device commands are simulated")
     try:
         listen = os.environ.get("TAPO_LISTEN") or f"{config.host}:{config.port}"
-        await log("info", "server", f"Tapo dashboard {__version__} started on {listen}")
+        await log("info", "server", f"Tapo dashboard {__version__} started on {listen}, database: {db.describe()}")
     except Exception:  # noqa: BLE001
         pass
     if config.scheduler_enabled:
@@ -225,7 +225,7 @@ def create_app() -> FastAPI:
     @app.get("/healthz", include_in_schema=False)
     async def healthz():
         try:
-            await db.q1("SELECT 1 AS ok")
+            await db.check()
             db_ok = True
         except Exception:  # noqa: BLE001
             db_ok = False

@@ -1,6 +1,8 @@
-"""Database schema + migrations runner (`python -m tapo migrate`).
+"""Creates and upgrades the tables (`python -m tapo migrate`).
 
-Applies `db/schema.sql` (CREATE TABLE IF NOT EXISTS / INSERT IGNORE — safe to
+SQLite: see sqlite_file.py. The app does that by itself whenever it starts.
+
+MariaDB: `run()` applies `db/schema.sql` (CREATE TABLE IF NOT EXISTS / INSERT IGNORE — safe to
 re-run) and then every `db/migrations/v*.sql` in version order. The migration
 files are idempotent, so no bookkeeping table is needed.
 
@@ -95,8 +97,27 @@ def _say(text: str, stream: TextIO | None = None) -> None:
         print(text, file=stream)
 
 
+def _run_sqlite(dry_run: bool) -> int:
+    from . import sqlite_file  # only here: MariaDB works without the sqlite module of Python, which some builds lack
+
+    try:
+        if dry_run:
+            todo = sqlite_file.update_file(config.db_path, dry_run=True)
+            for sql in todo:
+                _say(f"{sql};\n")
+            _say(f"{config.db_path}: {len(todo)} statement(s) to execute. Nothing was changed.")
+        else:
+            _say(sqlite_file.prepare_file(config.db_path) or f"{config.db_path}: up to date.")
+        return 0
+    except sqlite_file.PROBLEMS as e:
+        _say(f"The database {config.db_path} cannot be used: {e}")
+        return 1
+
+
 def run(only: str | None = None, dry_run: bool = False) -> int:
-    """Apply the schema and the migrations; with dry_run only print what would be executed."""
+    """Create or upgrade the tables; with dry_run only print what would be executed."""
+    if config.db_engine == "sqlite":
+        return _run_sqlite(dry_run)
     conn = pymysql.connect(
         host=config.db_host, port=config.db_port, user=config.db_user, password=config.db_password,
         database=config.db_name, charset="utf8mb4", autocommit=True,

@@ -23,6 +23,7 @@ import time
 from . import db
 from .logger import log
 from .settings import get_setting, set_setting
+from .util import now
 
 COOKIE_NAME = "tapo_admin"
 SESSION_TTL_DAYS = 30
@@ -111,8 +112,8 @@ async def is_valid_session(token: str | None) -> bool:
     if not token or len(token) > 64:
         return False
     row = await db.q1(
-        """SELECT last_seen_at IS NULL OR last_seen_at < NOW() - INTERVAL 1 HOUR AS stale
-             FROM app_admin_sessions WHERE token = %s AND expires_at > NOW() LIMIT 1""", (token,)
+        """SELECT last_seen_at IS NULL OR last_seen_at < %s AS stale
+             FROM app_admin_sessions WHERE token = %s AND expires_at > NOW() LIMIT 1""", (now() - dt.timedelta(hours=1), token)
     )
     if not row:
         return False

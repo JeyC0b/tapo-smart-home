@@ -183,7 +183,8 @@ async def _taking_over(login: tuple[str, str]) -> tuple[list[dict], list[dict]]:
     """
     if not all(login):
         return [], []
-    hubs = await db.q("SELECT id, name, ip, enabled FROM app_hubs WHERE username = %s AND BINARY password <> %s ORDER BY name", login)
+    hubs = [h for h in await db.q("SELECT id, name, ip, enabled, password FROM app_hubs WHERE username = %s ORDER BY name", (login[0],))
+            if h.pop("password") != login[1]]
 
     async def accepts(h: dict) -> bool | None:
         if not h["enabled"]:
