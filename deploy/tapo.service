@@ -1,5 +1,5 @@
 # systemd unit of the Tapo dashboard, as installed on the production server
-# (/etc/systemd/system/tapo.service; layout and updates: README.md, "Production deployment").
+# (/etc/systemd/system/tapo.service; layout and updates: docs/deployment.md, "With HTTPS and safe updates").
 #   install -m 644 deploy/tapo.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now tapo
 #
 # The scheduler (polling, rules, timers) runs inside this one process: never start a second instance.
@@ -27,6 +27,8 @@ UMask=0027
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
+# the folder of the SQLite file (DB_PATH in tapo.env); not used with MariaDB
+ReadWritePaths=-/data/app/tapo/data
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

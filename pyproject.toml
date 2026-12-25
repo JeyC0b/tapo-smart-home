@@ -1,6 +1,6 @@
 [project]
 name = "tapo-smart-home"
-version = "2.2.0"
+version = "2.3.0"
 description = "Self-hosted web dashboard and automation for TP-Link Tapo / Kasa smart-home devices"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -39,6 +39,7 @@ tapo = ["templates/**/*.html", "static/**/*", "i18n/*.json"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`"]
 
 [tool.ruff]
 target-version = "py311"

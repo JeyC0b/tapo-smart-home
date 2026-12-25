@@ -1,24 +1,20 @@
 """A home on a virtual clock, for tests of the automation as a whole.
 
 Real are the rules, the timers, the poller and the loops of the scheduler. Simulated are the clock (the event loop jumps to
-the next timer: a day takes about a second), the database (SQLite in memory, with the tables of db/schema.sql) and the
-devices. Those have a state of their own, can be out of reach, and a command can stay without confirmation.
+the next timer: a day takes about a second), the access to the database (its tables and statements are those of the app for
+SQLite, in memory) and the devices. Those have a state of their own, can be out of reach, and a command can stay without confirmation.
 """
 
 import asyncio
 import contextvars
 import datetime as dt
 import random
-import re
 import selectors
 import sqlite3
 import types
 
-import pymysql
-
-from tapo import db, logger, poller, rules, scheduler, tasks, util
-from tapo.config import ROOT
-from tapo.migrate import statements
+from tapo import db, db_sqlite, logger, poller, rules, scheduler, tasks, util
+from tapo.sqlite_file import SCHEMA
 
 START = dt.datetime(2026, 12, 24, 8, 0)
 clock = types.SimpleNamespace(now=0.0, wrong=0.0)  # seconds since START, and by how much the clock on the wall was corrected
@@ -59,30 +55,14 @@ _time = types.SimpleNamespace(time=_seconds, monotonic=lambda: clock.now + 1000)
 
 # ---------------------------------------------------------------- database
 
-DATETIMES: set[str] = set()  # columns
-
-
-def _tables():
-    """The tables of db/schema.sql for SQLite: names and defaults of the columns."""
-    for stmt in statements((ROOT / "db/schema.sql").read_text(encoding="utf-8")):
-        table = re.match(r"CREATE TABLE IF NOT EXISTS (\w+) \((.*)\) ENGINE", stmt, re.S)
-        columns = []
-        for line in re.split(r",\s*\n", table[2]) if table else ():
-            column = re.match(r"\s*([a-z]\w*)\s+(.*)", line, re.S)
-            if not column:
-                continue  # an index, a constraint or the rest of an ENUM
-            name, spec = column.groups()
-            if spec.startswith("DATETIME"):
-                DATETIMES.add(name)
-            default = re.search(r"DEFAULT ('[^']*'|\d+|CURRENT_TIMESTAMP)", spec)
-            columns.append(f"{name} INTEGER PRIMARY KEY" if "AUTO_INCREMENT" in spec else
-                           f"{name} DEFAULT {default[1].replace('CURRENT_TIMESTAMP', '(NOW())') if default else 'NULL'}")
-        if table:
-            yield f"CREATE TABLE {table[1]} ({', '.join(columns)})"
-
-
 class _Gone(asyncio.CancelledError):
     """The process that this coroutine belongs to has crashed."""
+
+
+def _error(kind, code):
+    e = kind("simulated")
+    e.sqlite_errorcode = code
+    return e
 
 
 _process = contextvars.ContextVar("process", default=0)
@@ -90,28 +70,21 @@ _in_transaction = contextvars.ContextVar("in_transaction", default=False)
 
 
 class Database:
-    """The functions of tapo.db. `down`: the server does not answer. `refuses(sql, params)`: it does not take this value."""
+    """The functions of tapo.db. `down`: the database cannot be used. `refuses(sql, params)`: it does not take this value."""
 
     def __init__(self):
-        self.con = sqlite3.connect(":memory:", isolation_level=None)
+        self.con = db_sqlite.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        for name, args, fn in (("NOW", 0, lambda: str(util.now())), ("LEAST", 2, min), ("GREATEST", 2, max)):
-            self.con.create_function(name, args, fn)
-        for table in _tables():
-            self.con.execute(table)
-        self.down, self.process, self._translated = False, 0, {}
+        # created_at and the like follow the virtual clock as well
+        self.con.executescript(SCHEMA.read_text(encoding="utf-8").replace("datetime('now', 'localtime')", "NOW()"))
+        self.down, self.process = False, 0
         self.refuses = lambda sql, params: False
         self.nested = []  # statements that needed a second connection while their task held one: enough of them block the pool
 
     def run(self, sql, params=None):
         if self.refuses(sql, params or ()):
-            raise pymysql.err.DataError(1264, "Out of range value")
-        text = self._translated.get(sql)
-        if text is None:
-            text = sql.replace(" FOR UPDATE", "").replace("%s", "?")
-            text = self._translated[sql] = re.sub(r"TIMESTAMPDIFF\(SECOND, ([\w.]+), NOW\(\)\)",
-                                                  r"(strftime('%s', NOW()) - strftime('%s', \1))", text)
-        return self.con.execute(text, [str(p) if isinstance(p, dt.datetime) else p for p in params or ()])
+            raise _error(sqlite3.IntegrityError, sqlite3.SQLITE_CONSTRAINT)
+        return self.con.execute(db_sqlite.translate(sql), [db_sqlite.to_db(p) for p in params or ()])
 
     async def _answer(self, sql, params):
         if _in_transaction.get():
@@ -120,15 +93,11 @@ class Database:
         if _process.get() != self.process:
             raise _Gone
         if self.down:
-            raise pymysql.err.OperationalError(2003, "Can't connect to the server")
+            raise _error(sqlite3.OperationalError, sqlite3.SQLITE_CANTOPEN)
         return self.run(sql, params)
 
     async def q(self, sql, params=None):
-        rows = [dict(r) for r in (await self._answer(sql, params)).fetchall()]
-        for r in rows:
-            for k in r.keys() & DATETIMES:
-                r[k] = r[k] and dt.datetime.fromisoformat(r[k])
-        return rows
+        return [dict(r) for r in (await self._answer(sql, params)).fetchall()]
 
     async def q1(self, sql, params=None):
         return next(iter(await self.q(sql, params)), None)

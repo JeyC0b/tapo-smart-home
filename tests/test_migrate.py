@@ -4,6 +4,7 @@ import io
 import re
 import sys
 from contextlib import nullcontext
+from dataclasses import replace
 
 import pytest
 
@@ -133,6 +134,7 @@ def executed(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setattr(migrate, "ROOT", tmp_path)
+    monkeypatch.setattr(migrate, "config", replace(migrate.config, db_engine="mariadb"))
     monkeypatch.setattr(migrate.pymysql, "connect", lambda **_: Database())
     return done
 

@@ -1,6 +1,9 @@
 # secrets / local config
 .env
 
+# the SQLite database and its backups
+/data/
+
 # Python
 .venv/
 __pycache__/

@@ -46,7 +46,7 @@ async def _hub(hub_id: int) -> dict[str, Any]:
 
 @router.get("/api/hubs")
 async def hubs_list():
-    return AppJSON(await db.q("SELECT id, name, ip, username, enabled, kind FROM app_hubs ORDER BY name"))
+    return AppJSON(await db.q("SELECT id, name, ip, username, enabled, kind FROM app_hubs ORDER BY name, id"))
 
 
 @router.patch("/api/hubs/{hub_id}")

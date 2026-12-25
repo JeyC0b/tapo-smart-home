@@ -95,7 +95,7 @@ async def home_data(request: Request) -> dict[str, Any]:
             w["config"] = {k: v for k, v in w["config"].items() if k not in SOURCE_KEYS}
     countdowns = await pending_countdowns()
     members = await load_members()
-    groups = await db.q("SELECT id, name, icon, room, enabled, config FROM app_device_groups WHERE enabled = 1 ORDER BY name")
+    groups = await db.q("SELECT id, name, icon, room, enabled, config FROM app_device_groups WHERE enabled = 1 ORDER BY name, id")
 
     if not admin:
         shown_groups = {to_int(w["config"].get("group_id")) for w in widgets if w["kind"] == "group"}
@@ -120,7 +120,7 @@ async def home_data(request: Request) -> dict[str, Any]:
 async def devices_data(_: Request) -> dict[str, Any]:
     devices = await db.q(
         """SELECT d.*, h.name AS hub_name FROM app_devices d LEFT JOIN app_hubs h ON h.id = d.hub_id
-            ORDER BY d.kind, COALESCE(d.custom_name, d.tapo_alias, d.device_id)"""
+            ORDER BY d.kind, COALESCE(d.custom_name, d.tapo_alias, d.device_id), d.id"""
     )
     for d in devices:
         caps = parse_json(d.get("capabilities"), None)
@@ -129,18 +129,18 @@ async def devices_data(_: Request) -> dict[str, Any]:
         """SELECT h.id, h.name, h.ip, h.username, h.enabled, h.kind, h.poll_interval_seconds, h.last_polled_at,
                   COUNT(d.id) AS child_count, COALESCE(SUM(d.online = 0), 0) AS offline_count
              FROM app_hubs h LEFT JOIN app_devices d ON d.hub_id = h.id
-            GROUP BY h.id ORDER BY h.kind DESC, h.name"""
+            GROUP BY h.id ORDER BY h.kind DESC, h.name, h.id"""
     )
     return {"devices": devices, "hubs": hubs}
 
 
 async def groups_data(_: Request) -> dict[str, Any]:
-    groups = await db.q("SELECT id, name, icon, room, enabled, config FROM app_device_groups ORDER BY name")
+    groups = await db.q("SELECT id, name, icon, room, enabled, config FROM app_device_groups ORDER BY name, id")
     members = await load_members()
     in_use = {m["device_id"] for ms in members.values() for m in ms}
     devices = await db.q(
         """SELECT id, custom_name, tapo_alias, device_id, kind, room, capabilities, excluded FROM app_devices
-            ORDER BY room, custom_name, tapo_alias"""
+            ORDER BY room, custom_name, tapo_alias, id"""
     )
     # Sensors and buttons cannot be switched; those that already are members stay visible to be removed.
     devices = [d for d in devices if d["id"] in in_use or (is_switchable(d) and not d["excluded"])]
@@ -171,8 +171,8 @@ async def logs_data(request: Request) -> dict[str, Any]:
         where.append("source = %s")
         args.append(source)
     if text:
-        where.append("(message LIKE %s OR meta LIKE %s)")
-        like = "%" + "".join("\\" + ch if ch in "%_\\" else ch for ch in text) + "%"
+        where.append("(message LIKE %s ESCAPE '!' OR meta LIKE %s ESCAPE '!')")
+        like = "%" + "".join("!" + ch if ch in "%_!" else ch for ch in text) + "%"
         args += [like, like]
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
     total = int((await db.q1(f"SELECT COUNT(*) AS c FROM app_logs {where_sql}", args) or {}).get("c") or 0)
@@ -196,7 +196,7 @@ async def rules_data(_: Request) -> dict[str, Any]:
     devices = [_card(d) for d in await db.q(
         f"""SELECT id, kind, custom_name, tapo_alias, model, room, capabilities, online, excluded
               FROM app_devices WHERE kind IN ({_kinds(RULE_DEVICE_KINDS)})
-             ORDER BY kind, COALESCE(custom_name, tapo_alias, device_id)"""
+             ORDER BY kind, COALESCE(custom_name, tapo_alias, device_id), id"""
     )]
     return {"devices": devices, "rules": await load_rules(), "running": running_chains(),
             "rulesEnabled": (await get_all_settings())["rules_enabled"],
@@ -215,7 +215,7 @@ async def timers_data(request: Request) -> dict[str, Any]:
     data = await list_timers(qp.get("view") or "pending", query_int(request, "page", 1), query_int(request, "size", 50))
     devices = [d for d in await db.q(
         """SELECT id, kind, custom_name, tapo_alias, device_id, room, excluded, capabilities FROM app_devices
-            ORDER BY room, COALESCE(custom_name, tapo_alias, device_id)"""
+            ORDER BY room, COALESCE(custom_name, tapo_alias, device_id), id"""
     ) if is_switchable(d)]  # by its abilities: a power strip is stored as kind "hub"
     for d in devices:
         del d["capabilities"]
@@ -233,10 +233,10 @@ async def widgets_data(_: Request) -> dict[str, Any]:
         """SELECT id, kind, custom_name, tapo_alias, model, room, state, brightness, temperature, humidity,
                   battery, energy_w, motion, online, last_seen_at, capabilities, excluded
              FROM app_devices
-            ORDER BY room, COALESCE(custom_name, tapo_alias, device_id)"""
+            ORDER BY room, COALESCE(custom_name, tapo_alias, device_id), id"""
     )]
     members = await load_members()
-    groups = await db.q("SELECT id, name, icon, room, config FROM app_device_groups WHERE enabled = 1 ORDER BY name")
+    groups = await db.q("SELECT id, name, icon, room, config FROM app_device_groups WHERE enabled = 1 ORDER BY name, id")
     for g in groups:
         g["config"] = parse_json(g.get("config"), None)
     return {"widgets": widgets, "devices": devices, "groups": groups, "httpValues": http_values,

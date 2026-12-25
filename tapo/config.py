@@ -36,8 +36,31 @@ def _int(name: str, default: int | None) -> int | None:
         return default
 
 
+NO_DATABASE = ("No database has been chosen yet: run `python -m tapo setup`. "
+               "(If the settings of this installation are kept somewhere else than in .env, load them first.)")
+
+
+def _db_engine() -> str:
+    """Installations from before there was a choice have no DB_ENGINE, but DB_HOST and the others: they stay with MariaDB.
+
+    With none of them there is no default. Commands that are run without the settings of the server would
+    otherwise create an empty SQLite file next to the real database, and say that all went well.
+    """
+    raw = (os.environ.get("DB_ENGINE") or "").strip().lower()
+    if not raw:
+        return "mariadb" if any(os.environ.get(k) for k in ("DB_HOST", "DB_USER", "DB_PASSWORD", "DB_NAME")) else ""
+    if raw not in ("sqlite", "mariadb"):
+        raise SystemExit(f"DB_ENGINE={raw} is not known. Choose sqlite or mariadb.")
+    return raw
+
+
 @dataclass(frozen=True)
 class Config:
+    #: "sqlite" (one file, nothing to install), "mariadb" (a server) or "" (nothing has been chosen yet).
+    db_engine: str
+    #: The file of SQLite.
+    db_path: Path
+    #: The server of MariaDB.
     db_host: str
     db_port: int
     db_user: str
@@ -71,6 +94,8 @@ def load_config() -> Config:
 
     dry_run = _bool("TAPO_DRY_RUN", False)
     return Config(
+        db_engine=_db_engine(),
+        db_path=ROOT / Path(os.environ.get("DB_PATH") or "data/tapo.db").expanduser(),
         db_host=os.environ.get("DB_HOST", "localhost"),
         db_port=_int("DB_PORT", 3306) or 3306,
         db_user=os.environ.get("DB_USER", "tapo"),

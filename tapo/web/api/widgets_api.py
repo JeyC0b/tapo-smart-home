@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from fastapi import APIRouter
@@ -27,11 +26,10 @@ async def _require_db_kind(kind: str) -> None:
     global _db_kinds
     if kind in _db_kinds:
         return
-    row = await db.q1(
-        "SELECT COLUMN_TYPE AS t FROM information_schema.COLUMNS"
-        " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'app_widgets' AND COLUMN_NAME = 'kind'"
-    )
-    _db_kinds = frozenset(v.replace("''", "'") for v in re.findall(r"'((?:[^']|'')*)'", str((row or {}).get("t") or "")))
+    accepted = await db.enum_values("app_widgets", "kind")
+    if accepted is None:
+        return
+    _db_kinds = accepted
     if kind not in _db_kinds:
         fail(409, "migration_required",
              "The database schema is out of date: run `python -m tapo migrate` on the server.")

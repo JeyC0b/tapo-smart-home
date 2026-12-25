@@ -82,7 +82,7 @@ async def insert_conditions(conn: TxConn, rule_id: int, conditions: list[dict[st
                 None if i == 0 else (c.get("combinator") or "AND"),
                 "http" if http else "device",
                 None if http else int(to_number(c.get("device_id")) or 0),
-                str(c["metric"]), str(c["operator"]), to_number(c.get("threshold")),
+                str(c["metric"]), str(c["operator"]), round(to_number(c.get("threshold")) or 0.0, 4),
                 str(c["http_url"]).strip() if http else None,
                 (c.get("http_method") or "GET") if http else "GET",
                 (str(c.get("http_json_path") or "").strip() or None) if http else None,
@@ -124,7 +124,6 @@ async def insert_actions(conn: TxConn, rule_id: int, actions: list[dict[str, Any
     for i, a in enumerate(actions):
         kind = str(a["kind"])
         av = a.get("action_value")
-        dur = to_number(a.get("duration_seconds"))
         await conn.execute(
             """INSERT INTO app_rule_actions
                  (rule_id, position, kind, target_device_id, action_value, duration_seconds)
@@ -133,7 +132,8 @@ async def insert_actions(conn: TxConn, rule_id: int, actions: list[dict[str, Any
                 rule_id, i, kind,
                 None if kind == "wait" else int(to_number(a.get("target_device_id")) or 0),
                 dumps(av) if isinstance(av, (dict, list)) else None,
-                None if dur is None else int(round(dur)),
+                # A step without a duration may still carry one from the form. Nobody has checked that.
+                int(round(to_number(a["duration_seconds"]) or 0)) if _positive(a.get("duration_seconds")) else None,
             ),
         )
 

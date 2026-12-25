@@ -23,6 +23,7 @@ from typing import Any
 
 from . import db, poller
 from .auth import purge_expired_sessions
+from .config import config
 from .logger import log, log_throttled, reset_throttle
 from .rules import evaluate_rules, needs_clock
 from .settings import DEFAULTS, get_number, get_setting
@@ -139,6 +140,8 @@ class Scheduler:
             await log("info", "scheduler", "the database is reachable again")
 
     async def _check_clock(self) -> None:
+        if config.db_engine == "sqlite":
+            return  # a file has no clock of its own
         try:
             row = await db.q1("SELECT NOW() AS n")
             skew = abs((row["n"] - dt.datetime.now()).total_seconds())
@@ -246,7 +249,7 @@ class Scheduler:
         try:
             await _prune("app_history", "recorded_at", history_days)
         except Exception as e:  # table missing until `migrate` has run
-            if db.error_code(e) != 1146:
+            if db.error_code(e) != db.ER_NO_SUCH_TABLE:
                 raise
         await _prune("app_task_runs", "ran_at", run_days)
         # By the time it finished: a monthly timer's row is a month old when it runs.
