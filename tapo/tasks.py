@@ -11,7 +11,10 @@ The newest command wins. Every successful command stores when it was meant to
 happen (`app_devices.last_command_at`); a retry or an overdue task that was
 planned earlier leaves that device alone, so an old ON never lands after the
 scheduled OFF. An automatic revert also gives way to a later revert of the same
-device: overlapping "on for N minutes" windows end when the last one does.
+device: overlapping "on for N minutes" windows end when the last one does. It
+does not give way to commands that nobody has decided: another revert, or a
+dependency. And a plain ON or OFF, by hand, by a timer or by a rule, decides
+about the device from then on: what was to end later is dropped (`switch_for_good`).
 
 Tasks that share a device run one after another in their planned order, all
 others at the same time: one dead hub delays nobody else.
@@ -31,9 +34,9 @@ from typing import Any
 
 from . import db
 from .logger import log
-from .poller import command_light, command_set_state, is_permanent, may_have_switched, poll_one
-from .settings import get_number
-from .util import dumps, local_after, name_of, now, parse_json
+from .poller import command_light, command_set_state, is_permanent, last_decision, may_have_switched, poll_one
+from .settings import get_number, get_setting
+from .util import age_seconds, dumps, local_after, name_of, now, parse_json
 
 TIMER_ACTIONS = ("on", "off", "toggle", "on_for", "off_for")
 REPEAT_KINDS = ("once", "minutely", "hourly", "daily", "weekly", "monthly")
@@ -42,7 +45,9 @@ RETRY_BACKOFF_SECS = (30, 60, 120, 300)
 DEFAULT_RETRY_MINUTES = 60
 DEFAULT_REVERT_RETRY_MINUTES = 24 * 60
 OVERRULED_SECS = 30      # a counter-action that a dependency or a stronger rule does not allow now is tried again after this time
+JOIN_SECS = 300          # so late "on for N minutes" may come after another command that has switched the device on
 WINDOW_GRACE_SECS = 120  # a vacation run may start this late after its window has closed
+STAYS = "the device stays as it was before"  # see leads_nowhere
 
 _log = logging.getLogger("tapo.tasks")
 
@@ -157,12 +162,12 @@ async def _run_due(task_id: int) -> None:
         try:
             await _run_one_task(t)
         except Exception as e:  # noqa: BLE001 - only bookkeeping can land here
-            if db.is_connection_error(e):
-                raise  # the row stays due and runs again when the database is back
+            if db.is_connection_error(e) or db.error_code(e) is not None:
+                raise  # says nothing about the device: the row stays due and runs again
             msg = (str(e) or type(e).__name__)[:500]
             await _finish(t, "failed", None, msg)
             await log("error", "scheduler", f"task #{task_id} failed", {"err": msg})
-    except Exception as e:  # noqa: BLE001 - the database is gone; the scheduler reports that
+    except Exception as e:  # noqa: BLE001 - mostly the database is gone; the scheduler reports that
         _log.error("task #%s: %s", task_id, str(e) or type(e).__name__)
     finally:
         _executing.discard(task_id)
@@ -215,9 +220,10 @@ async def _run_one_task(t: dict[str, Any]) -> None:
         await _schedule_revert(t, await _maybe_lit(t))
         await _finish(t, "cancelled", attempt, "outside the time window")
         return
-    if t.get("rule_id") and not t.get("is_revert") and not await db.q1(
-            "SELECT id FROM app_rules WHERE id = %s AND enabled = 1", (t["rule_id"],)):
-        await _finish(t, "cancelled", attempt, "the rule was switched off")  # a step it could not deliver
+    late = bool(t.get("rule_id") and not t.get("is_revert"))  # a step "on" that a rule could not deliver
+    if late and ((await get_setting("rules_enabled", "1")) != "1"
+                 or not await db.q1("SELECT id FROM app_rules WHERE id = %s AND enabled = 1", (t["rule_id"],))):
+        await _finish(t, "cancelled", attempt, "the rule was switched off")
         return
     if t["action"] in ("on_for", "off_for") and not (t.get("duration_minutes") or 0) > 0:
         # Rows of older versions: switching on without an end is not what "for N minutes" means.
@@ -225,40 +231,56 @@ async def _run_one_task(t: dict[str, Any]) -> None:
         await log("error", "scheduler", f"task #{t['id']} ({t['action']}): no duration is set")
         return
 
+    from .rules import belongs_to_running_chain
     targets = await _resolve_targets(t)
-    wanted = await _still_wanted(t, targets)
-    if (t.get("rule_id") or t.get("is_revert")) and any(_under_way[x.device] for x in targets):
-        return  # whether this row still counts depends on how that command ends: asked again at the next tick
-    if wanted and t.get("rule_id") and t.get("is_revert") and t["action"] in ("on", "off"):
+    if belongs_to_running_chain(t) or any(_under_way[x.device] for x in targets):
+        return  # whether this row still counts depends on how that chain or command ends: asked again at the next tick
+    with under_way([x.device for x in targets]):
+        await _switch_targets(t, targets, attempt, late)
+
+
+async def _switch_targets(t: dict[str, Any], targets: list[_Outcome], attempt: int, late: bool) -> None:
+    stays = bool(t.get("is_revert")) and await leads_nowhere(t)
+    wanted = await _still_wanted(t, targets) if not stays else []
+    if wanted and (late or t.get("is_revert")) and not t.get("device_ids"):
         from .rules import objection
         if found := await objection(t):
-            who, lasting = found
-            if lasting:  # a plain "on" / "off" of a stronger rule decides about the device from now on
-                await _finish(t, "cancelled", attempt, "overruled by another rule")
-            else:        # wait until nobody objects. `run_at` stays: a command that comes meanwhile is newer than this one
+            who, how = found
+            await log("debug", "scheduler", f"task #{t['id']} ({t['action']}): overruled by {who}")
+            # A dependency may allow a late step in a moment, when the other device was switched as well.
+            waits = how != "lasting rule" and (not late or (
+                how == "dependency" and age_seconds(t["run_at"]) < await _retry_window_secs(t)))
+            if waits:  # until nobody objects. `run_at` stays: a command that comes meanwhile is newer than this one
                 await db.execute("UPDATE app_scheduled_tasks SET retry_at = %s WHERE id = %s AND status = 'pending' AND run_at = %s",
                                  (local_after(OVERRULED_SECS), t["id"], t["run_at"]))
-            await log("debug", "scheduler", f"task #{t['id']} ({t['action']}): overruled by {who}")
+            else:
+                await _give_brightness_back(targets)
+                await _finish(t, "cancelled", attempt, "not allowed by a dependency" if how == "dependency" else "overruled by another rule")
             return
+    await _give_brightness_back([x for x in targets if x not in wanted])  # the lamp stays on for a later run, but not dimmed any more
     if not wanted:
-        reason = "superseded by a newer command" if targets else "the device no longer exists"
+        reason = "the device no longer exists" if not targets else STAYS if stays else "superseded by a newer command"
         await _finish(t, "cancelled" if targets else "failed", attempt, reason)
         await log("info" if targets else "warn", "scheduler", f"task #{t['id']} ({t['action']}): {reason}")
         return
+    if t["action"] == "toggle" and not t.get("retry_targets"):
+        # Should the end of this run not be stored, the next attempt has to send the same states and not to toggle again.
+        await db.execute("UPDATE app_scheduled_tasks SET retry_targets = %s WHERE id = %s AND status = 'pending' AND run_at = %s",
+                         (dumps([x.pin() for x in wanted]), t["id"], t["run_at"]))
 
     timed = t["action"] in ("on_for", "off_for") or is_vacation(t)
-    with under_way([x.device for x in wanted] if timed else []):
-        ended = {x.device: await ended_windows(x.device, "off" if x.on else "on") for x in wanted} if timed else {}
-        results = await asyncio.gather(*(_switch(t, x) for x in wanted))
-        await _conclude(t, attempt, results)
-        # Devices that were switched, or may have been, have a counter-action of their own now or a retry that sees to it.
-        await drop_windows([row for x in results if x.maybe or x.error is None for row in ended.get(x.device, ())])
+    ended = {x.device: await ended_windows(x.device, "off" if x.on else "on") for x in wanted} if timed else {}
+    results = await asyncio.gather(*(_switch(t, x) for x in wanted))
+    await _conclude(t, attempt, results)
+    # Devices that were switched, or may have been, have a counter-action of their own now or a retry that sees to it.
+    await cancel_ends([row for x in results if x.maybe or x.error is None for row in ended.get(x.device, ())])
 
 
 async def _conclude(t: dict[str, Any], attempt: int, results: list[_Outcome]) -> None:
     """Store what follows from an attempt: the counter-action, and a retry for what did not answer."""
     switched = [r for r in results if r.error is None]
     failed = [r for r in results if r.error is not None]
+    late = bool(t.get("rule_id") and not t.get("is_revert"))
 
     # 2) Auto-revert for the devices that really switched in THIS attempt.
     await _must_store(_schedule_revert(t, switched))
@@ -285,8 +307,8 @@ async def _conclude(t: dict[str, Any], attempt: int, results: list[_Outcome]) ->
         if not waits:
             await _schedule_revert(t, [r for r in failed if r.maybe])
             return
-        # One line when it starts and one when it ends: a lamp can stay unplugged for a day.
-        await log("warn" if attempt == 1 else "debug", "scheduler",
+        # One line when it starts and one when it ends: a lamp can stay unplugged for a day. (A rule has reported its own step.)
+        await log("warn" if attempt == 1 and not late else "debug", "scheduler",
                   f"task #{t['id']} ({t['action']}) attempt {attempt}/{max_attempts} failed — "
                   f"retrying at {next_at:%Y-%m-%d %H:%M:%S}", {"err": err_text, "devices": names})
         return
@@ -294,7 +316,7 @@ async def _conclude(t: dict[str, Any], attempt: int, results: list[_Outcome]) ->
     # Given up. A device that may have received its ON must still get its OFF.
     await _must_store(_schedule_revert(t, [r for r in failed if r.maybe]))
     await _finish(t, "failed", attempt, err_text)
-    await log("error", "scheduler",
+    await log("debug" if late else "error", "scheduler",
               f"task #{t['id']} ({t['action']}) gave up after {attempt} {'attempt' if attempt == 1 else 'attempts'}",
               {"err": err_text, "devices": names})
 
@@ -368,25 +390,38 @@ async def _still_wanted(t: dict[str, Any], targets: list[_Outcome]) -> list[_Out
     """Without the devices for which something newer than this task was already decided."""
     if not targets:
         return []
-    ids = [x.device for x in targets]
-    newer = {r["id"] for r in await db.q(
-        f"SELECT id FROM app_devices WHERE id IN ({','.join(['%s'] * len(ids))}) AND last_command_at > %s",
-        (*ids, t["run_at"]))}
-    if t.get("is_revert"):
+    wants = {x.device: int(x.on) for x in targets}
+    # What comes a few seconds after somebody else has switched the device on counts all the same: "for N minutes" has a time
+    # of its own, and a plain "on" of a person ends the time of the others.
+    by_person = not (t.get("rule_id") or t.get("is_revert") or is_vacation(t))
+    joins = (t["action"] in ("on_for", "off_for") or by_person and t["action"] in ("on", "off")) and (
+        not t.get("attempt_count") and age_seconds(t["run_at"]) < JOIN_SECS)
+    # (A command in the future: the clock went back. It says nothing about what is newer.)
+    commanded = await db.q(
+        f"SELECT id, state, last_command_at FROM app_devices WHERE id IN ({','.join(['%s'] * len(wants))}) AND last_command_at > %s AND last_command_at <= %s",
+        (*wants, t["run_at"], now()))
+    if is_end(t) or not t.get("rule_id"):  # but a step that a rule could not deliver must not come after the end of its own time either
+        commanded = [r for r in commanded if (last_decision(r["id"], r["last_command_at"]) or t["run_at"]) > t["run_at"]]
+    newer = {r["id"] for r in commanded if not (joins and r["state"] == wants[r["id"]])}
+    if is_end(t):
         for other in await db.q(
-            """SELECT device_id, device_ids, retry_targets FROM app_scheduled_tasks
+            """SELECT device_id, device_ids, retry_targets, base_state FROM app_scheduled_tasks
                 WHERE status = 'pending' AND is_revert = 1 AND action = %s AND id <> %s AND run_at > %s""",
             (t["action"], t["id"], t["run_at"]),
         ):
-            newer.update(task_devices(other))
+            newer.update(task_devices(other) if same_group(t, other) else ())
     return [x for x in targets if x.device not in newer]
 
 
 async def _switch(t: dict[str, Any], x: _Outcome) -> _Outcome:
+    for_good = t["action"] in ("on", "off", "toggle") and not (t.get("rule_id") or t.get("is_revert") or is_vacation(t))
     try:
-        if x.restore and not x.on:
-            await _give_brightness_back(x)
-        await command_set_state(x.device, x.on, at=t["run_at"])
+        if not x.on:
+            await _give_brightness_back([x])
+        if for_good:
+            await _switch_for_good(x.device, x.on, at=t["run_at"])
+        else:
+            await command_set_state(x.device, x.on, at=t["run_at"], is_end=is_end(t))
         x.maybe = False
     except Exception as e:  # noqa: BLE001
         x.error, x.maybe = e, x.maybe or may_have_switched(e)
@@ -409,6 +444,9 @@ async def _maybe_dim(t: dict[str, Any], x: _Outcome) -> None:
     if not is_vacation(t) or not chance or random.random() * 100 >= chance:
         return
     try:
+        if await db.q1("SELECT id FROM app_scheduled_tasks WHERE status = 'pending' AND is_revert = 1 AND action = 'off'"
+                       " AND device_id = %s LIMIT 1", (x.device,)):
+            return  # an earlier run has lit it and may have dimmed it: only that one knows how bright it was
         dev = await db.q1("SELECT capabilities, brightness FROM app_devices WHERE id = %s", (x.device,))
         if dev and (parse_json(dev.get("capabilities"), {}) or {}).get("brightness"):
             await command_light(x.device, brightness=20 + random.randrange(60))
@@ -417,13 +455,14 @@ async def _maybe_dim(t: dict[str, Any], x: _Outcome) -> None:
         pass
 
 
-async def _give_brightness_back(x: _Outcome) -> None:
-    try:
-        dev = await db.q1("SELECT state FROM app_devices WHERE id = %s", (x.device,))
-        if dev and dev.get("state") == 1:  # setting the brightness of an unlit lamp would switch it on
-            await command_light(x.device, brightness=x.restore)
-    except Exception:  # noqa: BLE001 - switching off is what matters
-        pass
+async def _give_brightness_back(targets: list[_Outcome]) -> None:
+    """Lamps that a vacation run has dimmed: when it is over, and also when they stay on after it."""
+    for x in targets:
+        try:
+            if x.restore:
+                await command_light(x.device, brightness=x.restore, only_lit=True)
+        except Exception:  # noqa: BLE001 - switching off is what matters
+            pass
 
 
 async def _schedule_revert(t: dict[str, Any], switched: list[_Outcome]) -> None:
@@ -436,13 +475,11 @@ async def _schedule_revert(t: dict[str, Any], switched: list[_Outcome]) -> None:
             minutes = random.randint(int(lo), int(hi))
     if not switched or minutes <= 0:
         return
-    ids = [s.device for s in switched]
-    await schedule_at(
-        ids[0], "on" if t["action"] == "off_for" else "off", local_after(minutes * 60), title=t.get("title"),
-        parent_task_id=t.get("parent_task_id") or t["id"], device_ids=ids, is_revert=True, rule_id=t.get("rule_id"),
-        targets=[_Outcome(s.device, t["action"] == "off_for", s.name, restore=s.restore).pin() for s in switched]
-        if any(s.restore for s in switched) else None,
-    )
+    on, run_at = t["action"] == "off_for", local_after(minutes * 60)
+    for x in switched:  # a row for each device: somebody may end the window of one of them, and none waits for another
+        await store_end(
+            x.device, "on" if on else "off", run_at, title=t.get("title"), parent_task_id=t.get("parent_task_id") or t["id"],
+            rule_id=t.get("rule_id"), targets=[_Outcome(x.device, on, x.name, restore=x.restore).pin()] if x.restore else None)
 
 
 _COPIED = ("device_id", "device_ids", "action", "note", "title", "repeat_kind", "repeat_interval", "repeat_day",
@@ -485,14 +522,14 @@ async def schedule_in(device_id: int, seconds: float, action: str, note: str | N
 
 async def schedule_at(device_id: int, action: str, run_at: dt.datetime, note: str | None = None, *,
                       parent_task_id: int | None = None, title: str | None = None, device_ids: list[int] | None = None,
-                      is_revert: bool = False, rule_id: int | None = None, origin: str | None = None,
+                      is_revert: bool = False, base_state: int | None = None, rule_id: int | None = None, origin: str | None = None,
                       targets: list[dict[str, Any]] | None = None, retry_at: dt.datetime | None = None) -> int:
     _, task_id = await db.execute(
         """INSERT INTO app_scheduled_tasks
-             (device_id, device_ids, action, run_at, note, title, parent_task_id, is_revert, rule_id, origin, retry_targets, retry_at)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+             (device_id, device_ids, action, run_at, note, title, parent_task_id, is_revert, base_state, rule_id, origin, retry_targets, retry_at)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (device_id, dumps(device_ids) if device_ids and len(device_ids) > 1 else None, action,
-         run_at.replace(microsecond=0), note, title, parent_task_id, 1 if is_revert else 0, rule_id, origin,
+         run_at.replace(microsecond=0), note, title, parent_task_id, 1 if is_revert else 0, base_state, rule_id, origin,
          dumps(targets) if targets else None, retry_at),
     )
     return task_id
@@ -542,16 +579,42 @@ async def cancel_rule_tasks(rule_id: int, device_id: int, keep: int = 0) -> int:
                                  "replaced by the same rule")
 
 
-async def pending_of_rule(rule_id: int, device_id: int) -> list[dict[str, Any]]:
-    return await db.q("SELECT id, action, is_revert FROM app_scheduled_tasks WHERE status = 'pending' AND rule_id = %s"
-                      " AND device_id = %s", (rule_id, device_id))
+async def pending_of_device(device_id: int) -> list[dict[str, Any]]:
+    """What is stored for a device by rules (all of it) and by timers (their counter-actions)."""
+    return await db.q("SELECT id, rule_id, device_id, action, is_revert, base_state, run_at FROM app_scheduled_tasks WHERE status = 'pending'"
+                      " AND device_id = %s AND device_ids IS NULL AND action IN ('on', 'off') AND (is_revert = 1 OR rule_id IS NOT NULL)", (device_id,))
 
 
-async def drop_undelivered(rule_id: int, device_id: int, action: str, since: dt.datetime) -> None:
-    """Give up what earlier steps of a rule could not deliver yet: a step that began at `since` has sent the opposite.
-    (Its own counter-action is dated later. It may be due already, when the command took long.)"""
-    await _cancel_pending("rule_id = %s AND device_id = %s AND action = %s AND run_at <= %s",
-                          (rule_id, device_id, action, since), "replaced by the same rule")
+async def cancel_rows(ids: list[int], reason: str) -> None:
+    if ids := [i for i in ids if i]:
+        await _cancel_pending(f"id IN ({','.join(['%s'] * len(ids))})", tuple(ids), reason)
+
+
+async def cancel_ends(rows: list[dict[str, Any]], restore: bool = True) -> None:
+    """Stored counter-actions that do not count any more, because the device was switched for good or for another time.
+    `restore`: a lamp that is on gets back the brightness that a vacation run has changed."""
+    from .rules import end_cancelled
+    if not rows:
+        return
+    dimmed = await _dimmed(f"id IN ({','.join(['%s'] * len(rows))})", [r["id"] for r in rows]) if restore else []
+    await cancel_rows([r["id"] for r in rows], "superseded by a newer command")
+    for r in rows:
+        if r["rule_id"]:
+            end_cancelled(r["rule_id"], r["device_id"])
+    await _give_brightness_back(dimmed)
+
+
+async def _dimmed(where: str, args: Any) -> list[_Outcome]:
+    """The lamps that one of these counter-actions is to give their brightness back."""
+    rows = await db.q(f"SELECT device_id, retry_targets FROM app_scheduled_tasks WHERE status = 'pending' AND retry_targets IS NOT NULL AND {where}", args)
+    return [_Outcome(r["device_id"], True, "", restore=_int_or_zero(x.get("b")))
+            for r in rows for x in _json_list(r["retry_targets"]) if isinstance(x, dict) and x.get("b")]
+
+
+async def drop_steps(device_id: int, rule_id: int | None = None) -> None:
+    """"Off" was decided: an "on" that a rule (this one, or any) could not deliver before must not arrive any more."""
+    await _cancel_pending("device_id = %s AND is_revert = 0 AND rule_id IS NOT NULL AND rule_id = COALESCE(%s, rule_id)",
+                          (device_id, rule_id), "superseded by a newer command")
 
 
 async def make_due(rule_id: int, device_id: int, action: str) -> None:
@@ -592,17 +655,24 @@ async def skip_next_run(t: dict[str, Any]) -> dt.datetime | bool | None:
 #
 # The counter-action of a rule is stored before its command is sent, and is deleted again when the command
 # was not sent after all. In between nobody can tell which of the stored rows count: they are left alone.
+# And whoever finds the device in the wanted state meanwhile must not rely on that.
 #
 # Overlapping windows of one device end when the last one does: a switch-off gives way to a later one
 # (_still_wanted). That must not hold for a window which somebody has ended by switching the device off,
 # or "on for 10 minutes" would last as long as the four hours that were cancelled by hand before.
+#
+# Windows in both directions: "on for an hour", and meanwhile "off for an hour". When both are over, the
+# device is where it was before the first of them. Every end of such a group has that state in `base_state`,
+# and one that leads away from it is only carried out while another window still wants that (leads_nowhere).
+# (When only such an end is left of a group, the device is in its state for good, and a new group begins.)
 
 _under_way: Counter[int] = Counter()  # device → commands that are not done yet
+_on_its_way: set[tuple[int, int]] = set()  # rule and device whose counter-action is stored, while its command has not arrived yet
 
 
 @contextmanager
 def under_way(device_ids: list[int]) -> Iterator[None]:
-    """Around the command of a rule or the first one of a new window, and the bookkeeping that depends on its outcome."""
+    """Around the command of a rule or a timer, the decision that leads to it and the bookkeeping that depends on its outcome."""
     _under_way.update(device_ids)
     try:
         yield
@@ -613,27 +683,120 @@ def under_way(device_ids: list[int]) -> Iterator[None]:
                 del _under_way[d]
 
 
-async def ended_windows(device_id: int, action: str) -> list[int]:
+@contextmanager
+def on_its_way(rule_id: int, device_id: int) -> Iterator[None]:
+    """Around a command of a rule and the storing of its counter-action."""
+    _on_its_way.add((rule_id, device_id))
+    try:
+        yield
+    finally:
+        _on_its_way.discard((rule_id, device_id))
+
+
+def is_under_way(device_id: int, own: int = 0) -> bool:
+    """Is somebody switching the device, or about to decide about it (besides `own` commands of the caller)?"""
+    return _under_way[device_id] > own
+
+
+async def store_end(device_id: int, action: str, run_at: dt.datetime, *, base_state: int | None = None, rule_id: int | None = None, **kw: Any) -> int:
+    """Store the counter-action of a window that begins now. Either the device goes back for good then, or this window
+    interrupts one in the other direction, whose own end leads to where the device belongs (or did so when this rule began).
+    `base_state`: known already, because the device is in its state for the time of other windows."""
+    if base_state is None:
+        back = int(action == "on")
+        interrupts = await db.q1("SELECT id FROM app_scheduled_tasks WHERE status = 'pending' AND is_revert = 1 AND device_id = %s AND base_state = %s"
+                                 " AND (action = %s OR rule_id = %s) LIMIT 1", (device_id, 1 - back, "off" if back else "on", rule_id))
+        base_state = 1 - back if interrupts or await _is_unconfirmed(device_id, bool(back)) else back
+    return await schedule_at(device_id, action, run_at, is_revert=True, base_state=base_state, rule_id=rule_id, **kw)
+
+
+async def _is_unconfirmed(device_id: int, on: bool) -> bool:
+    """Has a timer perhaps switched the device for some minutes, and is still trying? Then the end of its window is not stored yet."""
+    return any(p.get("maybe") and p.get("d") == device_id and p.get("on") == on for t in await db.q(
+        "SELECT retry_targets FROM app_scheduled_tasks WHERE status = 'pending' AND is_revert = 0 AND retry_targets IS NOT NULL"
+        " AND (action IN ('on_for', 'off_for') OR is_random = 1)") for p in _json_list(t["retry_targets"]) if isinstance(p, dict))
+
+
+def same_group(a: dict[str, Any] | None, b: dict[str, Any] | None) -> bool:
+    """Do these counter-actions belong to windows that overlap? (Unknown for rows of an older version.)"""
+    return not a or not b or None in (a.get("base_state"), b.get("base_state")) or a["base_state"] == b["base_state"]
+
+
+def is_end(t: dict[str, Any]) -> bool:
+    """Is this row such a counter-action? Not when it is a plain "off" that a rule could not deliver (see rules._hand_over)."""
+    return t.get("base_state") is not None or bool(t.get("is_revert") and not t.get("rule_id"))
+
+
+async def leads_nowhere(t: dict[str, Any], at: dt.datetime | None = None) -> bool:
+    """Would this counter-action (now, or `at` that time) bring the device into a state that it only had for some minutes, and
+    these are over meanwhile?"""
+    from .rules import is_later
+    back = int(t["action"] == "on")
+    return t.get("base_state") == 1 - back and not any(is_later(other, at) for other in await db.q(
+        "SELECT id, is_revert, run_at FROM app_scheduled_tasks WHERE status = 'pending' AND is_revert = 1 AND device_id = %s AND action = %s",
+        (t["device_id"], "off" if back else "on")))
+
+
+async def end_dropped(t: dict[str, Any]) -> None:
+    """Somebody has cancelled this counter-action on the Timers page: the state that it was to end is one for good now, and
+    what switches the device back to it later does so in any case."""
+    from .rules import end_cancelled
+    if t["rule_id"]:
+        end_cancelled(t["rule_id"], t["device_id"])
+    await db.execute("UPDATE app_scheduled_tasks SET base_state = %s WHERE status = 'pending' AND is_revert = 1 AND base_state IS NOT NULL"
+                     " AND device_id = %s AND action = %s", (int(t["action"] == "off"), t["device_id"], "on" if t["action"] == "off" else "off"))
+
+
+async def decided(device_id: int, on: bool, restore: bool = True) -> None:
+    """The device was switched for good. What was to end later does not count any more, neither does what the rules wanted from
+    it until now. A command that is on its way may still arrive after this one: its end stays, and ends in the new state."""
+    from .rules import forget
+    windows = await db.q("SELECT id, rule_id, device_id, action FROM app_scheduled_tasks WHERE status = 'pending' AND is_revert = 1"
+                         " AND device_id = %s AND device_ids IS NULL", (device_id,))
+    kept = [w for w in windows if (w["rule_id"], device_id) in _on_its_way]
+    await cancel_ends([w for w in windows if w not in kept], restore)
+    if kept:
+        await db.execute(f"UPDATE app_scheduled_tasks SET base_state = %s WHERE base_state IS NOT NULL AND id IN ({','.join(['%s'] * len(kept))})",
+                         (int(on), *(w["id"] for w in kept)))
+    forget(device_id, int(not on))
+
+
+async def switch_for_good(device_id: int, on: bool) -> None:
+    """The command of a person, or of a rule that says "on" or "off" and nothing about a time."""
+    with under_way([device_id]):
+        await _switch_for_good(device_id, on, at=now())
+
+
+async def _switch_for_good(device_id: int, on: bool, at: dt.datetime) -> None:
+    if not on:
+        await _give_brightness_back(await _dimmed("device_id = %s AND is_revert = 1", (device_id,)))
+    await command_set_state(device_id, on, at=at)
+    try:
+        await decided(device_id, on)
+    except Exception as e:  # noqa: BLE001 - the device was switched, that is what the caller wants to know
+        _log.error("device #%s: %s", device_id, str(e) or type(e).__name__)
+
+
+async def ended_windows(device_id: int, action: str) -> list[dict[str, Any]]:
     """Stored counter-actions of windows that are over: the device already is in the state they lead to.
 
     To be called inside `under_way()`. None are reported while another command is under way as well: the
-    device may still be off because that one has not arrived yet.
+    device may still be off because that one has not arrived yet. Nor those of a rule whose step "on" the
+    timers still try to deliver.
     """
     rows = await db.q(
-        """SELECT t.id FROM app_scheduled_tasks t JOIN app_devices d ON d.id = t.device_id
+        """SELECT t.id, t.rule_id, t.device_id FROM app_scheduled_tasks t JOIN app_devices d ON d.id = t.device_id
+             LEFT JOIN app_scheduled_tasks late ON late.status = 'pending' AND late.rule_id = t.rule_id AND late.device_id = t.device_id
+                                               AND late.base_state IS NULL AND late.action <> t.action
             WHERE t.device_id = %s AND t.status = 'pending' AND t.is_revert = 1 AND t.device_ids IS NULL
-              AND t.action = %s AND d.state = %s""", (device_id, action, int(action == "on")))
-    return [r["id"] for r in rows] if _under_way[device_id] <= 1 else []
+              AND t.action = %s AND d.state = %s AND late.id IS NULL""", (device_id, action, int(action == "on")))
+    return rows if _under_way[device_id] <= 1 else []
 
 
 async def restart_window(task_id: int, seconds: float) -> None:
-    """The command has arrived: "for N minutes" begins now, not when it was sent (a busy hub can take minutes)."""
-    await db.execute("UPDATE app_scheduled_tasks SET run_at = %s WHERE id = %s AND status = 'pending'", (local_after(seconds), task_id))
-
-
-async def drop_windows(ids: list[int]) -> None:
-    if ids:
-        await _cancel_pending(f"id IN ({','.join(['%s'] * len(ids))})", tuple(ids), "superseded by a newer command")
+    """"For N minutes" begins (again) now: the command has arrived (a busy hub can take minutes), or the rule is still true."""
+    await db.execute("""UPDATE app_scheduled_tasks SET run_at = %s, attempt_count = 0, retry_at = NULL, retry_targets = NULL, error_message = NULL
+                         WHERE id = %s AND status = 'pending'""", (local_after(seconds), task_id))
 
 
 # ---------------------------------------------------------------- next occurrence
@@ -792,12 +955,13 @@ def day_target_hash(parent_id: int, day: dt.date) -> int:
 
 
 async def _runs_in_window(chain_id: int, start: dt.datetime, end: dt.datetime, exclude_id: int) -> int:
-    """Runs of the timer that belong to this window: also failed ones, or a dead lamp would never let it rest."""
+    """Runs of the timer that belong to this window: also failed ones and those that the next one has ended while they
+    were being retried, or a dead lamp would never let it rest."""
     if not chain_id:
         return 0
     row = await db.q1(
         """SELECT COUNT(*) AS c FROM app_scheduled_tasks
-            WHERE (id = %s OR parent_task_id = %s) AND is_revert = 0 AND status <> 'cancelled'
+            WHERE (id = %s OR parent_task_id = %s) AND is_revert = 0 AND (status <> 'cancelled' OR attempt_count > 0)
               AND id <> %s AND run_at >= %s AND run_at <= %s""",
         (chain_id, chain_id, exclude_id, start, end),
     )

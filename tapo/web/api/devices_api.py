@@ -15,9 +15,8 @@ from ...poller import (
     command_fan,
     command_light,
     command_native_countdown,
-    command_set_state,
 )
-from ...tasks import cancel_countdown, start_countdown
+from ...tasks import cancel_countdown, start_countdown, switch_for_good
 from ...util import clamp, local_after, name_of, parse_json, to_number
 from ..common import AppJSON, is_number, ok, path_id, query_int, read_obj, text_or_none
 
@@ -109,7 +108,7 @@ async def device_state(device_id: str, request: Request):
     if not isinstance(b.get("on"), bool):
         invalid("on")
     try:
-        await command_set_state(did, b["on"])
+        await switch_for_good(did, b["on"])
     except Exception as e:  # noqa: BLE001
         await device_error(e, "set state")
     return ok()
